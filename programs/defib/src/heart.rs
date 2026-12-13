@@ -148,7 +148,8 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     } else if price * 10_000 > refp * (10_000 + p.up_bps as u128) && tokens > 0 {
         Act::Sell((tokens as u128 * p.sell_frac_bps as u128 / 10_000) as u64, "STRENGTH_SELL")
     } else if now - last_move_ts > p.quiet_secs as i64 {
-        let budget = (avail as u128 * p.quiet_frac_bps as u128 / 10_000) as u64;
+        // small young vaults still trade the minimum size in silence (heart alive from minute one)
+        let budget = ((avail as u128 * p.quiet_frac_bps as u128 / 10_000) as u64).max(if avail >= 10 * MIN_TRADE { MIN_TRADE } else { 0 });
         let tok_value = (tokens as u128 * price / PQ) as u64;
         if budget < MIN_TRADE { Act::None }
         else if tok_value < avail { Act::Buy(budget, "QUIET") }
