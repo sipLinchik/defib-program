@@ -197,3 +197,34 @@ pub fn verify_locked(sc: &AccountView, mint: &Address, heart: &Address, burn: &A
         && &d[114..146] == burn.as_ref() && d[146..148] == HEART_BURN_BPS.to_le_bytes();
     if ok { Ok(()) } else { Err(DefibError::BadAccountData.into()) }
 }
+
+/// init_heart — permissionless. Creates the heart for any pump coin whose creator-fee sharing is already
+/// locked to exactly [heart vault 80% / burn vault 20%] (verified by reading the pump_fees account).
+/// accounts: [payer (s,w), config, mint, sharing_config, heart_vault (w), heart_state (w), system]
+pub fn init_heart(program_id: &Address, accounts: &mut [AccountView]) -> ProgramResult {
+    let [payer, config, mint, sharing, heart_vault, heart_state, _system, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    require_signer(payer)?;
+    let cfg = load_config(program_id, config)?;
+    if cfg.paused { return Err(DefibError::Paused.into()); }
+    let (burn, _) = find_pda(&[SEED_BURN], program_id);
+    let (hv, _) = find_pda(&[SEED_HEART, mint.address().as_ref()], program_id);
+    let (hs, hs_bump) = find_pda(&[SEED_HEART_STATE, mint.address().as_ref()], program_id);
+    if heart_vault.address() != &hv || heart_state.address() != &hs { return Err(DefibError::BadPda.into()); }
+    if !mint.owned_by(&TOKEN_2022) { return Err(DefibError::BadOwner.into()); }
+    verify_locked(sharing, mint.address(), &hv, &burn)?;
+    if !heart_state.is_data_empty() || heart_state.owned_by(program_id) { return Err(DefibError::AlreadyInitialized.into()); }
+    let rent = Rent::get()?;
+    let base = rent.try_minimum_balance(0)?;
+    if heart_vault.lamports() < base { sys::transfer(payer, heart_vault, base - heart_vault.lamports())?; }
+    let hsb = [hs_bump];
+    sys::create_pda_account(payer, heart_state, rent.try_minimum_balance(HEART_STATE_LEN)?, HEART_STATE_LEN as u64, program_id,
+        &[SEED_HEART_STATE, mint.address().as_ref(), &hsb])?;
+    let mut h = heart_state.try_borrow_mut()?;
+    h[0] = HEART_STATE_DISC;
+    h[1] = CONFIG_VERSION;
+    h[2] = hs_bump;
+    h[3..35].copy_from_slice(mint.address().as_ref());
+    Ok(())
+}

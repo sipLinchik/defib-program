@@ -466,3 +466,44 @@ fn burn_defib_buys_and_burns_only_the_set_defib_mint() {
     let ix = burn_ix(&t, |_| {});
     assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]).unwrap_err().contains("Custom(6011)"));
 }
+
+// ---------------- init_heart ----------------
+fn init_heart_ix(t: &T, sharing: Address) -> Instruction {
+    let mint = t.mint.pubkey();
+    Instruction::new_with_bytes(t.pid, &[10], vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new_readonly(mint, false), AccountMeta::new_readonly(sharing, false),
+        AccountMeta::new(pda(&[b"heart", mint.as_ref()], &t.pid), false), AccountMeta::new(pda(&[b"heart_state", mint.as_ref()], &t.pid), false),
+        AccountMeta::new_readonly(SYSTEM, false)])
+}
+
+#[test]
+fn init_heart_only_for_coins_locked_to_our_heart_and_burn() {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
+    let crank = t.crank.insecure_clone();
+    let sharing = a(t.f["sharing"].as_str().unwrap());
+    // already has a heart (created at launch)
+    let ix = init_heart_ix(&t, sharing);
+    assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6009)"));
+    // remove heart state → init_heart recreates it from the locked sharing config
+    let hs = pda(&[b"heart_state", t.mint.pubkey().as_ref()], &t.pid);
+    t.svm.set_account(hs, Account { lamports: 0, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    let ix = init_heart_ix(&t, sharing);
+    send(&mut t.svm, &[ix], &[&crank]).unwrap();
+    assert_eq!(t.svm.get_account(&hs).unwrap().data[0], 0xD3);
+    // a forged "sharing config" (right data, wrong owner/address) is rejected
+    let mut forged = t.svm.get_account(&sharing).unwrap();
+    forged.owner = Address::new_unique();
+    let fake = Address::new_unique();
+    t.svm.set_account(fake, forged).unwrap();
+    t.svm.set_account(hs, Account { lamports: 0, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    let ix = init_heart_ix(&t, fake);
+    assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6005)"));
+    // shares not exactly ours (attacker 80%) → rejected
+    let mut d = t.svm.get_account(&sharing).unwrap();
+    d.data[80..112].copy_from_slice(Address::new_unique().as_ref());
+    t.svm.set_account(sharing, d).unwrap();
+    let ix = init_heart_ix(&t, sharing);
+    assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6007)"));
+}

@@ -45,6 +45,7 @@ pub enum Ix {
     Airdrop = 7,
     HeartTick = 8,
     BurnDefib = 9,
+    InitHeart = 10,
 }
 
 pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -60,6 +61,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         7 => airdrop::airdrop(program_id, accounts, rest),
         8 => heart::heart_tick(program_id, accounts, rest),
         9 => burn::burn_defib(program_id, accounts, rest),
+        10 => launch::init_heart(program_id, accounts),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
