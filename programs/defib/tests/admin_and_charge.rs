@@ -217,3 +217,79 @@ fn nobody_can_take_vault_funds() {
     }
     assert_eq!((e.svm.get_balance(&charge), e.svm.get_balance(&burn)), before, "vault balances must not change");
 }
+
+// ---------------- discharge_begin ----------------
+fn begin_ix(e: &Env, payer: &Address, selector: &Address, n: u64, rebirth: Option<Address>) -> Instruction {
+    let mut d = vec![5u8];
+    d.extend(Address::new_unique().as_ref()); // original mint
+    d.extend([7u8; 32]); d.extend([9u8; 32]);  // result hash, airdrop root
+    for t in [&b"GATO Reborn"[..], &b"GATOREBORN"[..], &b"https://usedefib.com/meta/0.json"[..]] { d.push(t.len() as u8); d.extend(t); }
+    let n_le = n.to_le_bytes();
+    Instruction::new_with_bytes(e.pid, &d, vec![
+        AccountMeta::new(*payer, true), AccountMeta::new_readonly(*selector, true),
+        AccountMeta::new(pda(&[b"config"], &e.pid), false), AccountMeta::new(pda(&[b"charge"], &e.pid), false),
+        AccountMeta::new(rebirth.unwrap_or_else(|| pda(&[b"rebirth", &n_le], &e.pid)), false),
+        AccountMeta::new(pda(&[b"escrow", &n_le], &e.pid), false), AccountMeta::new_readonly(SYSTEM, false),
+    ])
+}
+
+fn send2(e: &mut Env, ix: Instruction, payer: &Keypair, other: &Keypair) -> Result<(), String> {
+    let tx = Transaction::new(&[payer, other], Message::new(&[ix], Some(&payer.pubkey())), e.svm.latest_blockhash());
+    let r = e.svm.send_transaction(tx).map(|_| ()).map_err(|f| format!("{:?} {}", f.err, f.meta.logs.join(" | ")));
+    e.svm.expire_blockhash();
+    r
+}
+
+fn fund_charge(e: &mut Env, lamports: u64) {
+    let charge = pda(&[b"charge"], &e.pid);
+    let rent0 = e.svm.minimum_balance_for_rent_exemption(0);
+    e.svm.set_account(charge, Account { lamports: rent0 + lamports, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+}
+
+#[test]
+fn discharge_begin_rules() {
+    let mut e = initialized();
+    let (payer, sel, att, op) = (e.attacker.insecure_clone(), e.selector.insecure_clone(), Keypair::new(), e.operator.insecure_clone());
+    e.svm.airdrop(&att.pubkey(), SOL).unwrap();
+    let charge = pda(&[b"charge"], &e.pid);
+    let rent0 = e.svm.minimum_balance_for_rent_exemption(0);
+
+    // below threshold (0.1 SOL)
+    fund_charge(&mut e, SOL / 20);
+    let ix = begin_ix(&e, &payer.pubkey(), &sel.pubkey(), 0, None);
+    assert!(err_code(&send2(&mut e, ix, &payer, &sel)).contains("Custom(6011)"));
+
+    fund_charge(&mut e, SOL / 4);
+    // wrong selector
+    let ix = begin_ix(&e, &payer.pubkey(), &att.pubkey(), 0, None);
+    assert!(err_code(&send2(&mut e, ix, &payer, &att)).contains("Custom(6001)"));
+    // forged rebirth address
+    let ix = begin_ix(&e, &payer.pubkey(), &sel.pubkey(), 0, Some(Address::new_unique()));
+    assert!(send2(&mut e, ix, &payer, &sel).is_err());
+    // paused
+    let ix = op_ix(&e, &op.pubkey(), 3, &[1]); send(&mut e, ix, &op).unwrap();
+    let ix = begin_ix(&e, &payer.pubkey(), &sel.pubkey(), 0, None);
+    assert!(err_code(&send2(&mut e, ix, &payer, &sel)).contains("Custom(6004)"));
+    let ix = op_ix(&e, &op.pubkey(), 3, &[0]); send(&mut e, ix, &op).unwrap();
+    assert_eq!(e.svm.get_balance(&charge), Some(rent0 + SOL / 4), "failed attempts must not move funds");
+
+    // success
+    let ix = begin_ix(&e, &payer.pubkey(), &sel.pubkey(), 0, None);
+    send2(&mut e, ix, &payer, &sel).unwrap();
+    let rebirth_acc = e.svm.get_account(&pda(&[b"rebirth", &0u64.to_le_bytes()], &e.pid)).unwrap();
+    let escrow = e.svm.get_balance(&pda(&[b"escrow", &0u64.to_le_bytes()], &e.pid)).unwrap();
+    assert_eq!(e.svm.get_balance(&charge), Some(rent0), "charge emptied down to its rent base");
+    assert_eq!(escrow + rebirth_acc.lamports, SOL / 4, "nothing lost: escrow + rebirth rent = charge");
+    assert_eq!(rebirth_acc.owner, e.pid);
+    let d = cfg(&e);
+    assert_eq!(u64_at(&d, OFF_STATE + 40), 1, "discharges");
+    assert_eq!(u64_at(&d, OFF_STATE + 16), 0, "accounted reset");
+
+    // replay of the same discharge (n=0) is impossible; next one is n=1 and needs a new charge
+    let ix = begin_ix(&e, &payer.pubkey(), &sel.pubkey(), 0, None);
+    assert!(send2(&mut e, ix, &payer, &sel).is_err());
+    fund_charge(&mut e, SOL);
+    let ix = begin_ix(&e, &payer.pubkey(), &sel.pubkey(), 1, None);
+    send2(&mut e, ix, &payer, &sel).unwrap();
+    assert_eq!(u64_at(&cfg(&e), OFF_STATE + 40), 2);
+}

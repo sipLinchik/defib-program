@@ -45,3 +45,17 @@ pub fn transfer_signed(from: &AccountView, to: &AccountView, lamports: u64, seed
     let n = seeds.iter().position(|s| s.is_empty()).unwrap_or(4);
     invoke_signed(&ix, &[from, to], &[Signer::from(&seeds[..n])])
 }
+
+/// Create a program-owned account where both `from` (a system PDA vault) and `to` (new PDA) sign via seeds.
+pub fn create_account_signed(
+    from: &AccountView, to: &AccountView, lamports: u64, space: u64, owner: &Address, signers: &[Signer],
+) -> ProgramResult {
+    let mut data = [0u8; 52];
+    data[0..4].copy_from_slice(&0u32.to_le_bytes());
+    data[4..12].copy_from_slice(&lamports.to_le_bytes());
+    data[12..20].copy_from_slice(&space.to_le_bytes());
+    data[20..52].copy_from_slice(owner.as_ref());
+    let metas = [InstructionAccount::writable_signer(from.address()), InstructionAccount::writable_signer(to.address())];
+    let ix = InstructionView { program_id: &SYSTEM_PROGRAM, data: &data, accounts: &metas };
+    invoke_signed(&ix, &[from, to], signers)
+}

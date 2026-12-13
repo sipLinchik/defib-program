@@ -160,6 +160,7 @@ impl<'a> Reader<'a> {
         Ok(Address::from(b))
     }
     pub fn remaining(&self) -> usize { self.buf.len() - self.pos }
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], ProgramError> { self.take(n) }
 }
 
 pub struct Writer<'a> { buf: &'a mut [u8], pos: usize }
@@ -177,4 +178,72 @@ impl<'a> Writer<'a> {
     pub fn u64(&mut self, v: u64) -> Result<(), ProgramError> { self.put(&v.to_le_bytes()) }
     pub fn i64(&mut self, v: i64) -> Result<(), ProgramError> { self.put(&v.to_le_bytes()) }
     pub fn addr(&mut self, a: &Address) -> Result<(), ProgramError> { self.put(a.as_ref()) }
+    pub fn bytes(&mut self, b: &[u8]) -> Result<(), ProgramError> { self.put(b) }
+}
+
+// ---------------- Rebirth ----------------
+pub const REBIRTH_DISC: u8 = 0xD2;
+pub const SEED_REBIRTH: &[u8] = b"rebirth";
+pub const SEED_ESCROW: &[u8] = b"escrow";
+pub const NAME_MAX: usize = 32;
+pub const SYMBOL_MAX: usize = 10;
+pub const URI_MAX: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Stage { Begun = 1, Launched = 2, Bought = 3, Airdropped = 4, Done = 5 }
+
+/// One discharge. PDA ["rebirth", n_le]. Escrow (system PDA) ["escrow", n_le] holds the charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rebirth {
+    pub bump: u8,
+    pub escrow_bump: u8,
+    pub stage: u8,
+    pub n: u64,
+    pub original_mint: Address,
+    pub new_mint: Address,
+    /// sha256 of the published discharge result JSON (votes, balances at slot, winner, airdrop list).
+    pub result_hash: [u8; 32],
+    /// sha256 commitment to the airdrop list (recipient, amount bps) — airdrop can only follow it.
+    pub airdrop_root: [u8; 32],
+    pub escrow_amount: u64,
+    pub created_ts: i64,
+    pub name: [u8; NAME_MAX],
+    pub name_len: u8,
+    pub symbol: [u8; SYMBOL_MAX],
+    pub symbol_len: u8,
+    pub uri: [u8; URI_MAX],
+    pub uri_len: u8,
+}
+
+pub const REBIRTH_LEN: usize = 2 + 3 + 8 + 32 * 4 + 8 + 8 + NAME_MAX + 1 + SYMBOL_MAX + 1 + URI_MAX + 1 + 64;
+
+impl Rebirth {
+    pub fn load(data: &[u8]) -> Result<Self, ProgramError> {
+        if data.len() != REBIRTH_LEN || data[0] != REBIRTH_DISC || data[1] != CONFIG_VERSION {
+            return Err(DefibError::BadAccountData.into());
+        }
+        let mut r = Reader::new(&data[2..]);
+        let mut x = Self {
+            bump: r.u8()?, escrow_bump: r.u8()?, stage: r.u8()?, n: r.u64()?, original_mint: r.addr()?,
+            new_mint: r.addr()?, result_hash: r.addr()?.to_bytes(), airdrop_root: r.addr()?.to_bytes(),
+            escrow_amount: r.u64()?, created_ts: r.i64()?, name: [0; NAME_MAX], name_len: 0,
+            symbol: [0; SYMBOL_MAX], symbol_len: 0, uri: [0; URI_MAX], uri_len: 0,
+        };
+        x.name.copy_from_slice(r.bytes(NAME_MAX)?); x.name_len = r.u8()?;
+        x.symbol.copy_from_slice(r.bytes(SYMBOL_MAX)?); x.symbol_len = r.u8()?;
+        x.uri.copy_from_slice(r.bytes(URI_MAX)?); x.uri_len = r.u8()?;
+        Ok(x)
+    }
+
+    pub fn store(&self, data: &mut [u8]) -> Result<(), ProgramError> {
+        if data.len() != REBIRTH_LEN { return Err(DefibError::BadAccountData.into()); }
+        data[0] = REBIRTH_DISC;
+        data[1] = CONFIG_VERSION;
+        let mut w = Writer::new(&mut data[2..]);
+        w.u8(self.bump)?; w.u8(self.escrow_bump)?; w.u8(self.stage)?; w.u64(self.n)?; w.addr(&self.original_mint)?;
+        w.addr(&self.new_mint)?; w.bytes(&self.result_hash)?; w.bytes(&self.airdrop_root)?; w.u64(self.escrow_amount)?;
+        w.i64(self.created_ts)?; w.bytes(&self.name)?; w.u8(self.name_len)?; w.bytes(&self.symbol)?;
+        w.u8(self.symbol_len)?; w.bytes(&self.uri)?; w.u8(self.uri_len)
+    }
 }

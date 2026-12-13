@@ -16,6 +16,7 @@ pub mod sys;
 
 use error::DefibError;
 use pinocchio::{
+    cpi::{Seed, Signer},
     error::ProgramError,
     sysvars::{clock::Clock, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
@@ -35,6 +36,7 @@ pub enum Ix {
     SetDefibMint = 2,
     SetPause = 3,
     SyncCharge = 4,
+    DischargeBegin = 5,
 }
 
 pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -45,6 +47,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         2 => set_defib_mint(program_id, accounts, rest),
         3 => set_pause(program_id, accounts, rest),
         4 => sync_charge(program_id, accounts),
+        5 => discharge_begin(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -192,5 +195,74 @@ fn sync_charge(program_id: &Address, accounts: &mut [AccountView]) -> ProgramRes
     let (t, ts) = charge::quiet_ease(cfg.threshold, cfg.last_discharge_ts, now, &cfg.params);
     cfg.threshold = t;
     cfg.last_discharge_ts = ts;
+    save_config(config, &cfg)
+}
+
+/// discharge_begin(original_mint, result_hash, airdrop_root, name, symbol, uri) — selector signs the
+/// choice; anyone pays the tx fee. Requires charge ≥ threshold and not paused. Moves the whole charge
+/// into escrow PDA ["escrow", n] (only `discharge_launch` can spend it: pump buy + heart capital),
+/// records the Rebirth and recomputes the threshold.
+/// accounts: [payer (s,w), selector (s), config (w), charge_vault (w), rebirth (w), escrow (w), system_program]
+fn discharge_begin(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [_payer, selector, config, charge, rebirth, escrow, _system, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let mut cfg = load_config(program_id, config)?;
+    if cfg.paused { return Err(DefibError::Paused.into()); }
+    require_signer(selector)?;
+    if selector.address() != &cfg.selector { return Err(DefibError::NotSelector.into()); }
+    expect_pda(charge, &[SEED_CHARGE], cfg.charge_bump, program_id)?;
+
+    let mut r = Reader::new(data);
+    let original_mint = r.addr()?;
+    let result_hash = r.addr()?.to_bytes();
+    let airdrop_root = r.addr()?.to_bytes();
+    let mut text = |max: usize| -> Result<([u8; URI_MAX], u8), ProgramError> {
+        let len = r.u8()? as usize;
+        if len == 0 || len > max { return Err(ProgramError::InvalidInstructionData); }
+        let mut buf = [0u8; URI_MAX];
+        buf[..len].copy_from_slice(r.bytes(len)?);
+        Ok((buf, len as u8))
+    };
+    let (name_b, name_len) = text(NAME_MAX)?;
+    let (sym_b, symbol_len) = text(SYMBOL_MAX)?;
+    let (uri, uri_len) = text(URI_MAX)?;
+
+    let rent = Rent::get()?;
+    let base = rent.try_minimum_balance(0)?;
+    let rebirth_rent = rent.try_minimum_balance(REBIRTH_LEN)?;
+    let level = charge.lamports().saturating_sub(base);
+    if level < cfg.threshold { return Err(DefibError::BelowThreshold.into()); }
+
+    let n = cfg.discharges;
+    let n_le = n.to_le_bytes();
+    let (rb_addr, rb_bump) = find_pda(&[SEED_REBIRTH, &n_le], program_id);
+    let (es_addr, es_bump) = find_pda(&[SEED_ESCROW, &n_le], program_id);
+    if rebirth.address() != &rb_addr || escrow.address() != &es_addr { return Err(DefibError::BadPda.into()); }
+
+    // the Rebirth record is paid from the charge (discharge overhead); the rest goes to escrow
+    let cb = [cfg.charge_bump];
+    let charge_seeds = [Seed::from(SEED_CHARGE), Seed::from(&cb)];
+    let rbb = [rb_bump];
+    let rebirth_seeds = [Seed::from(SEED_REBIRTH), Seed::from(&n_le), Seed::from(&rbb)];
+    sys::create_account_signed(charge, rebirth, rebirth_rent, REBIRTH_LEN as u64, program_id,
+        &[Signer::from(&charge_seeds), Signer::from(&rebirth_seeds)])?;
+    let amount = level.checked_sub(rebirth_rent).ok_or(DefibError::MathOverflow)?;
+    sys::transfer_signed(charge, escrow, amount, &[SEED_CHARGE, &cb])?;
+
+    let now = Clock::get()?.unix_timestamp;
+    let mut name = [0u8; NAME_MAX]; name.copy_from_slice(&name_b[..NAME_MAX]);
+    let mut symbol = [0u8; SYMBOL_MAX]; symbol.copy_from_slice(&sym_b[..SYMBOL_MAX]);
+    let rb = Rebirth {
+        bump: rb_bump, escrow_bump: es_bump, stage: Stage::Begun as u8, n, original_mint, new_mint: Address::default(),
+        result_hash, airdrop_root, escrow_amount: amount, created_ts: now, name, name_len, symbol, symbol_len, uri, uri_len,
+    };
+    rb.store(&mut rebirth.try_borrow_mut()?)?;
+
+    cfg.threshold = charge::next_threshold(cfg.threshold, cfg.ema_flow_lpm, &cfg.params);
+    cfg.discharges = n + 1;
+    cfg.accounted = 0;
+    cfg.last_discharge_ts = now;
+    cfg.last_sync_ts = now;
     save_config(config, &cfg)
 }
