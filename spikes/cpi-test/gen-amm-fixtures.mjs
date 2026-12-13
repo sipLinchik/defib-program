@@ -18,9 +18,12 @@ const online = new OnlinePumpAmmSdk(conn), off = new PumpAmmSdk();
 const state = await online.swapSolanaState(pool, heart);
 const buyIxs = await off.buyQuoteInput(state, new BN(10_000_000), 2);
 const sellIxs = await off.sellBaseInput(state, new BN(1_000_000), 2);
+const burn = PublicKey.findProgramAddressSync([Buffer.from("burn")], pid)[0];
+const burnState = await online.swapSolanaState(pool, burn);
+const burnBuyIxs = await off.buyQuoteInput(burnState, new BN(10_000_000), 2);
 const describe = (ixs) => ixs.map((ix) => ({ program: ix.programId.toBase58(), data: ix.data.toString("hex"),
   keys: ix.keys.map((k) => ({ pubkey: k.pubkey.toBase58(), signer: k.isSigner, writable: k.isWritable })) }));
-const all = [...new Set([...buyIxs, ...sellIxs].flatMap((ix) => ix.keys.map((k) => k.pubkey.toBase58())))];
+const all = [...new Set([...buyIxs, ...sellIxs, ...burnBuyIxs].flatMap((ix) => ix.keys.map((k) => k.pubkey.toBase58())))];
 const accounts = {};
 for (let i = 0; i < all.length; i += 100) {
   const batch = all.slice(i, i + 100);
@@ -33,7 +36,7 @@ for (const k of [mint, P.bondingCurvePda(mint)]) {
   if (info) accounts[k.toBase58()] = { lamports: info.lamports, owner: info.owner.toBase58(), data: info.data.toString("base64") };
 }
 fs.writeFileSync("../../programs/defib/tests/fixtures/amm.json", JSON.stringify({ programId: pid.toBase58(), mint: mint.toBase58(), pool: pool.toBase58(),
-  heart: heart.toBase58(), curve: P.bondingCurvePda(mint).toBase58(), buy: describe(buyIxs), sell: describe(sellIxs), accounts, fetchedAt: new Date().toISOString() }, null, 1));
+  heart: heart.toBase58(), curve: P.bondingCurvePda(mint).toBase58(), buy: describe(buyIxs), sell: describe(sellIxs), burnBuy: describe(burnBuyIxs), burn: burn.toBase58(), accounts, fetchedAt: new Date().toISOString() }, null, 1));
 console.log("pool", pool.toBase58(), "owner", accounts[pool.toBase58()]?.owner);
 console.log("buy ixs:", buyIxs.map((ix) => `${ix.programId.toBase58().slice(0, 6)}(${ix.keys.length})`).join(" "));
 console.log("sell ixs:", sellIxs.map((ix) => `${ix.programId.toBase58().slice(0, 6)}(${ix.keys.length})`).join(" "));

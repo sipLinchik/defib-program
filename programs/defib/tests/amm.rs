@@ -36,7 +36,7 @@ fn params() -> Vec<u8> {
     v
 }
 
-struct T { svm: LiteSVM, f: serde_json::Value, pid: Address, crank: Keypair, mint: Address }
+struct T { svm: LiteSVM, f: serde_json::Value, pid: Address, crank: Keypair, mint: Address, op: Keypair }
 
 fn send(svm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair]) -> Result<String, String> {
     let tx = Transaction::new(signers, Message::new(ixs, Some(&signers[0].pubkey())), svm.latest_blockhash());
@@ -76,7 +76,8 @@ fn setup() -> T {
     svm.set_account(hs, Account { lamports: 10_000_000, data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
     let heart = pda(&[b"heart", mint.as_ref()], &pid);
     svm.set_account(heart, Account { lamports: SOL, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
-    T { svm, f, pid, crank, mint }
+    svm.airdrop(&op.pubkey(), SOL).unwrap();
+    T { svm, f, pid, crank, mint, op }
 }
 
 fn keys(v: &serde_json::Value) -> Vec<AccountMeta> {
@@ -140,4 +141,37 @@ fn heart_trades_on_pumpswap_after_migration() {
     println!("{log}");
     assert!(log.contains("heart:QUIET"), "{log}");
     assert!(tokens(&t) < tk0, "sold some base");
+}
+
+#[test]
+fn burn_defib_on_pumpswap_after_migration() {
+    let mut t = setup();
+    let pool = a(t.f["pool"].as_str().unwrap());
+    let burn = pda(&[b"burn"], &t.pid);
+    let (crank, op) = (t.crank.insecure_clone(), t.op.insecure_clone());
+    // this migrated coin plays $DEFIB
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], t.mint.as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    t.svm.set_account(burn, Account { lamports: SOL / 10, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    let bata = Address::find_program_address(&[burn.as_ref(), SPL.as_ref(), t.mint.as_ref()], &ATA).0;
+    let b = t.f["burnBuy"].as_array().unwrap();
+    let n = b[4]["keys"].as_array().unwrap().len() as u8;
+    let mk = |pool: Address| {
+        let mut m = vec![AccountMeta::new(crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false), AccountMeta::new(burn, false),
+            AccountMeta::new(t.mint, false), AccountMeta::new(bata, false), AccountMeta::new_readonly(pool, false), AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(SPL, false)];
+        for ix in [&b[0], &b[3], &b[4]] { m.extend(keys(ix)); }
+        m.push(AccountMeta::new_readonly(ATA, false));
+        Instruction::new_with_bytes(t.pid, &[9, 3, n], m)
+    };
+    let supply = |svm: &LiteSVM| u64::from_le_bytes(svm.get_account(&a(t.f["mint"].as_str().unwrap())).unwrap().data[36..44].try_into().unwrap());
+    let s0 = supply(&t.svm);
+    let ix = mk(Address::new_unique());
+    assert!(send(&mut t.svm, &[cb(1_400_000), ix], &[&crank]).is_err(), "foreign pool rejected");
+    let ix = mk(pool);
+    let tx = Transaction::new(&[&crank], Message::new(&[cb(1_400_000), ix], Some(&crank.pubkey())), t.svm.latest_blockhash());
+    let meta = t.svm.send_transaction(tx).map_err(|f| f.meta.logs.join("\n")).unwrap();
+    println!("{}", meta.logs.iter().find(|l| l.contains("burn:")).unwrap());
+    let s1 = supply(&t.svm);
+    assert!(s1 < s0, "supply burned: {s0} → {s1}");
+    assert_eq!(u64::from_le_bytes(t.svm.get_account(&bata).unwrap().data[64..72].try_into().unwrap()), 0);
 }
