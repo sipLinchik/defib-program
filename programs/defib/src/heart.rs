@@ -66,12 +66,22 @@ pub(crate) fn log(msg: &str) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Act { None, Buy(u64, &'static str), Sell(u64, &'static str) }
 
-/// accounts: [payer (s,w), config, heart_state (w), heart_vault (w), mint (w), heart_ata (w), bonding_curve, system, token_2022]
+/// accounts: [payer (s,w), config, heart_state (w), heart_vault (w), mint (w), heart_ata (w), bonding_curve | canonical pool, system, token program of the mint]
 ///   mode 1 (buy):  + heart ATA create (6) + pump buy (18) + ATA program      mode 2 (sell): + pump sell (16)
-/// data: mode u8
+///   mode 3 (PumpSwap buy): + WSOL ATA create (6) + base ATA create (6) + pump_amm buy (n)   mode 4 (PumpSwap sell): + WSOL ATA create (6) + pump_amm sell (n)
+/// data: mode u8, [n u8 for modes 3/4]
 pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mode = *data.first().ok_or(ProgramError::InvalidInstructionData)?;
-    let need = N_FIXED + if mode == 1 { N_HEART_ATA + N_HEART_BUY + 1 } else if mode == 2 { N_HEART_SELL } else { 0 };
+    let n_amm = data.get(1).copied().unwrap_or(0) as usize;
+    let amm_mode = mode == 3 || mode == 4;
+    if amm_mode && n_amm < 17 { return Err(ProgramError::InvalidInstructionData); }
+    let amm_off = if mode == 3 { 2 * crate::amm::N_ATA } else { crate::amm::N_ATA };
+    let need = N_FIXED + match mode {
+        1 => N_HEART_ATA + N_HEART_BUY + 1,
+        2 => N_HEART_SELL,
+        3 | 4 => amm_off + n_amm,
+        _ => return Err(ProgramError::InvalidInstructionData),
+    };
     if accounts.len() < need { return Err(ProgramError::NotEnoughAccountKeys); }
     let (fixed, segs) = accounts.split_at_mut(N_FIXED);
     let [payer, config, hstate, vault, mint, hata, curve, _system, token] = fixed else {
@@ -85,10 +95,14 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     let (hv_addr, hv_bump) = find_pda(&[SEED_HEART, mint.address().as_ref()], program_id);
     if hstate.address() != &hs_addr || vault.address() != &hv_addr { return Err(DefibError::BadPda.into()); }
     if hstate.try_borrow()?.first() != Some(&HEART_STATE_DISC) { return Err(DefibError::BadAccountData.into()); }
-    if token.address() != &TOKEN_2022 { return Err(DefibError::BadProgram.into()); }
-    let (curve_addr, _) = Address::find_program_address(&[b"bonding-curve", mint.address().as_ref()], &PUMP);
-    if curve.address() != &curve_addr || !curve.owned_by(&PUMP) { return Err(DefibError::BadPda.into()); }
-    let (want_ata, _) = Address::find_program_address(&[hv_addr.as_ref(), TOKEN_2022.as_ref(), mint.address().as_ref()], &ATA_PROGRAM);
+    if !crate::amm::is_token_program(token.address()) || !mint.owned_by(token.address()) { return Err(DefibError::BadProgram.into()); }
+    if amm_mode {
+        crate::amm::check_pool(curve, mint.address())?; // `curve` slot holds the canonical PumpSwap pool here
+    } else {
+        let (curve_addr, _) = Address::find_program_address(&[b"bonding-curve", mint.address().as_ref()], &PUMP);
+        if curve.address() != &curve_addr || !curve.owned_by(&PUMP) { return Err(DefibError::BadPda.into()); }
+    }
+    let (want_ata, _) = Address::find_program_address(&[hv_addr.as_ref(), token.address().as_ref(), mint.address().as_ref()], &ATA_PROGRAM);
     if hata.address() != &want_ata { return Err(DefibError::BadPda.into()); }
 
     let reserves = |c: &AccountView| -> Result<(u128, u128, bool), ProgramError> {
@@ -96,9 +110,14 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
         if d.len() < 49 { return Err(DefibError::BadAccountData.into()); }
         Ok((rd64(&d, 8) as u128, rd64(&d, 16) as u128, d[48] != 0))
     };
-    let (vtok, vsol, complete) = reserves(curve)?;
-    if complete { return Err(DefibError::WrongStage.into()); } // migrated: PumpSwap path (heart_tick_amm)
-    if vtok == 0 { return Err(DefibError::BadAccountData.into()); }
+    let market = |curve: &AccountView, segs: &[AccountView]| -> Result<(u128, u128), ProgramError> {
+        if amm_mode { return crate::amm::reserves(curve, &segs[amm_off..amm_off + n_amm]); }
+        let (t, q, complete) = reserves(curve)?;
+        if complete { return Err(DefibError::WrongStage.into()); } // migrated → use modes 3/4 (PumpSwap)
+        Ok((t, q))
+    };
+    let (vtok, vsol) = market(curve, segs)?;
+    if vtok == 0 || vsol == 0 { return Err(DefibError::BadAccountData.into()); }
     let price = vsol * PQ / vtok;
 
     let clock = Clock::get()?;
@@ -145,7 +164,14 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     let reason = match act {
         Act::None => "",
         Act::Buy(amt, why) => {
-            if mode != 1 { return Err(DefibError::HeartModeMismatch.into()); }
+            if mode != 1 && mode != 3 { return Err(DefibError::HeartModeMismatch.into()); }
+            let before = token_balance(hata);
+            let net = amt as u128 * (10_000 - CURVE_FEE_BPS) / 10_000;
+            let expected = vtok - vsol * vtok / (vsol + net);
+            let min_out = (expected * (10_000 - SLIPPAGE_BPS) / 10_000).max(1) as u64;
+            if mode == 3 {
+                crate::amm::buy(vault, &[SEED_HEART, mint.address().as_ref(), &vb], hata, mint.address(), segs, n_amm, amt, min_out)?;
+            } else {
             let (s_ata, rest) = segs.split_at(N_HEART_ATA);
             let s_buy = &rest[..N_HEART_BUY];
             let same = |a: &AccountView, b: &Address| a.address() == b;
@@ -153,15 +179,12 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
                 || !same(&s_buy[2], mint.address()) || !same(&s_buy[5], hata.address()) || !same(&s_buy[6], &vault_addr) || !same(&s_buy[11], &PUMP)
             { return Err(DefibError::BadPda.into()); }
             cpi_slice(&ATA_PROGRAM, &[1], s_ata, &vault_addr, &seeds)?;
-            let before = token_balance(hata);
-            let net = amt as u128 * (10_000 - CURVE_FEE_BPS) / 10_000;
-            let expected = vtok - vsol * vtok / (vsol + net);
-            let min_out = (expected * (10_000 - SLIPPAGE_BPS) / 10_000).max(1) as u64;
             let mut d = [0u8; 26];
             d[..8].copy_from_slice(&D_BUY_EXACT_SOL_IN);
             d[8..16].copy_from_slice(&amt.to_le_bytes());
             d[16..24].copy_from_slice(&min_out.to_le_bytes());
             cpi_slice(&PUMP, &d, s_buy, &vault_addr, &seeds)?;
+            }
             let bought = token_balance(hata).saturating_sub(before);
             sol_moved = amt; tok_moved = bought;
             if why == "DIP_BUY" {
@@ -172,28 +195,32 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
                     d[1..9].copy_from_slice(&burned.to_le_bytes());
                     d[9] = 6;
                     let metas = [InstructionAccount::writable(hata.address()), InstructionAccount::writable(mint.address()), InstructionAccount::readonly_signer(&vault_addr)];
-                    let ix = InstructionView { program_id: &TOKEN_2022, data: &d, accounts: &metas };
+                    let ix = InstructionView { program_id: token.address(), data: &d, accounts: &metas };
                     invoke_signed(&ix, &[&*hata, &*mint, &*vault], &[Signer::from(&seeds)])?;
                 }
             }
             why
         }
         Act::Sell(q, why) => {
-            if mode != 2 { return Err(DefibError::HeartModeMismatch.into()); }
+            if mode != 2 && mode != 4 { return Err(DefibError::HeartModeMismatch.into()); }
+            if q == 0 { return Err(DefibError::BelowThreshold.into()); }
+            let before = vault.lamports();
+            let gross = vsol - vsol * vtok / (vtok + q as u128);
+            let min_sol = (gross * (10_000 - CURVE_FEE_BPS - SLIPPAGE_BPS) / 10_000) as u64;
+            if mode == 4 {
+                crate::amm::sell(vault, &[SEED_HEART, mint.address().as_ref(), &vb], hata, mint.address(), segs, n_amm, q, min_sol)?;
+            } else {
             let s_sell = &segs[..N_HEART_SELL];
             let same = |a: &AccountView, b: &Address| a.address() == b;
             if !same(&s_sell[2], mint.address()) || !same(&s_sell[5], hata.address()) || !same(&s_sell[6], &vault_addr) || !same(&s_sell[11], &PUMP) {
                 return Err(DefibError::BadPda.into());
             }
-            if q == 0 { return Err(DefibError::BelowThreshold.into()); }
-            let before = vault.lamports();
-            let gross = vsol - vsol * vtok / (vtok + q as u128);
-            let min_sol = (gross * (10_000 - CURVE_FEE_BPS - SLIPPAGE_BPS) / 10_000) as u64;
             let mut d = [0u8; 24];
             d[..8].copy_from_slice(&D_SELL);
             d[8..16].copy_from_slice(&q.to_le_bytes());
             d[16..24].copy_from_slice(&min_sol.to_le_bytes());
             cpi_slice(&PUMP, &d, s_sell, &vault_addr, &seeds)?;
+            }
             sol_moved = vault.lamports().saturating_sub(before);
             tok_moved = q;
             why
@@ -208,7 +235,7 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     }
 
     // observation + EMA reference (at most once per cooldown window, so tick spam can't drag ref)
-    let (vtok2, vsol2, _) = reserves(curve)?;
+    let (vtok2, vsol2) = market(curve, segs)?;
     let price_after = vsol2 * PQ / vtok2.max(1);
     let mut d = hstate.try_borrow_mut()?;
     if slot.saturating_sub(last_obs_slot) >= p.cooldown_slots as u64 || rd128(&d, O_REF) == 0 {

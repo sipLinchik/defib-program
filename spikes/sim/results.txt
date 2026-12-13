@@ -1,0 +1,37 @@
+coins: 21 { weak: 10, graduated: 7, mid: 4 } trades: 2236
+
+=== Part 1: charge threshold (fee 0.30% of volume, T0 = 0.1 + 0.02 overhead) ===
+W=5m weak      coins 10 | reached 1st discharge: 0/10, median t1 —m | discharges/coin median 0 max 0 | interval median —m p90 —m | size median — SOL
+W=5m graduated coins 7 | reached 1st discharge: 5/7, median t1 2.1m | discharges/coin median 2 max 9 | interval median 1.6m p90 62.1m | size median 0.122 SOL
+W=5m mid       coins 4 | reached 1st discharge: 4/4, median t1 0.0m | discharges/coin median 4 max 18 | interval median 5.3m p90 27.3m | size median 0.148 SOL
+W=10m weak      coins 10 | reached 1st discharge: 0/10, median t1 —m | discharges/coin median 0 max 0 | interval median —m p90 —m | size median — SOL
+W=10m graduated coins 7 | reached 1st discharge: 5/7, median t1 2.1m | discharges/coin median 2 max 7 | interval median 2.4m p90 62.1m | size median 0.122 SOL
+W=10m mid       coins 4 | reached 1st discharge: 4/4, median t1 0.0m | discharges/coin median 4 max 12 | interval median 8.4m p90 30.0m | size median 0.191 SOL
+W=20m weak      coins 10 | reached 1st discharge: 0/10, median t1 —m | discharges/coin median 0 max 0 | interval median —m p90 —m | size median — SOL
+W=20m graduated coins 7 | reached 1st discharge: 5/7, median t1 2.1m | discharges/coin median 2 max 5 | interval median 3.9m p90 40.0m | size median 0.122 SOL
+W=20m mid       coins 4 | reached 1st discharge: 4/4, median t1 0.0m | discharges/coin median 3 max 8 | interval median 5.0m p90 44.0m | size median 0.300 SOL
+
+=== Part 2: heart grid (Reborn coin on SOL, creator fee 0.30% → 80% heart) ===
+top 8 by score (median drawdown reduction × vault survival, penalty if heart share > 30%):
+d=0.08 u=0.08 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.3% | vault>20% kept 95% | vault end ×1.26
+d=0.08 u=0.12 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.3% | vault>20% kept 95% | vault end ×1.26
+d=0.03 u=0.05 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.5% | vault>20% kept 86% | vault end ×0.90
+d=0.03 u=0.08 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.5% | vault>20% kept 86% | vault end ×0.90
+d=0.03 u=0.12 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.5% | vault>20% kept 86% | vault end ×0.90
+d=0.05 u=0.08 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.4% | vault>20% kept 86% | vault end ×1.25
+d=0.05 u=0.12 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.4% | vault>20% kept 86% | vault end ×1.25
+d=0.02 u=0.05 buy=0.25 refα=0.15 | ΔmaxDD median 0.1pp | heart share 0.5% | vault>20% kept 76% | vault end ×0.90
+baseline (Heartbeat d=3% u=8% buy=15% refα=0.05): ΔmaxDD 0.0pp | share 0.3% | survive 86% | vault end ×1.29
+
+per-group with best params:
+weak      n=10 | heart vol 0.19 SOL vs trader 75.4 SOL | burned 0.67M tok | trades dip/sell/quiet 7/10/90 | maxDD med 5% → 5% | crank comp 0.0011 SOL
+graduated n=7 | heart vol 4.39 SOL vs trader 1206.2 SOL | burned 5.57M tok | trades dip/sell/quiet 76/213/298 | maxDD med 33% → 33% | crank comp 0.0059 SOL
+mid       n=4 | heart vol 7.41 SOL vs trader 1560.8 SOL | burned 12.10M tok | trades dip/sell/quiet 73/79/28 | maxDD med 68% → 68% | crank comp 0.0018 SOL
+
+=== chosen vs Heartbeat base ===
+Heartbeat base d3 u8 buy15 α5  weak      survive 100% | vault end med ×1.03 | share 0.50% | trades dip/sell/quiet 15/38/70 | burned 0.75M
+Heartbeat base d3 u8 buy15 α5  graduated survive 71% | vault end med ×1.72 | share 0.33% | trades dip/sell/quiet 159/339/199 | burned 4.38M
+Heartbeat base d3 u8 buy15 α5  mid       survive 75% | vault end med ×15.63 | share 0.34% | trades dip/sell/quiet 128/69/10 | burned 9.36M
+chosen d5 u8 buy20 α10         weak      survive 90% | vault end med ×0.90 | share 0.53% | trades dip/sell/quiet 17/15/83 | burned 1.05M
+chosen d5 u8 buy20 α10         graduated survive 86% | vault end med ×3.15 | share 0.30% | trades dip/sell/quiet 118/249/269 | burned 5.30M
+chosen d5 u8 buy20 α10         mid       survive 75% | vault end med ×15.63 | share 0.34% | trades dip/sell/quiet 121/90/10 | burned 11.75M

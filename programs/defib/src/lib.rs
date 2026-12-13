@@ -11,6 +11,7 @@
 
 pub mod charge;
 pub mod airdrop;
+pub mod amm;
 pub mod burn;
 pub mod error;
 pub mod heart;

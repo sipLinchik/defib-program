@@ -141,3 +141,13 @@ for (const [g, cs] of Object.entries(groups)) {
   console.log(`${g.padEnd(9)} n=${rs.length} | heart vol ${fmt(sum((x) => x.h.heartVol), 2)} SOL vs trader ${fmt(sum((x) => x.h.traderVol), 1)} SOL | burned ${fmt(sum((x) => x.h.burned) / 1e6, 2)}M tok | trades dip/sell/quiet ${sum((x) => x.h.trades.DIP_BUY)}/${sum((x) => x.h.trades.STRENGTH_SELL)}/${sum((x) => x.h.trades.QUIET)} | maxDD med ${fmt(pct(rs.map((x) => x.n.maxDD), 0.5) * 100, 0)}% → ${fmt(pct(rs.map((x) => x.h.maxDD), 0.5) * 100, 0)}% | crank comp ${fmt(sum((x) => x.h.spentOnFees), 4)} SOL`);
 }
 fs.writeFileSync("results.json", JSON.stringify({ at: new Date().toISOString(), coins: coins.length, grid: results }, null, 1));
+
+console.log("\n=== chosen vs Heartbeat base ===");
+for (const [label, over] of [["Heartbeat base d3 u8 buy15 α5", {}], ["chosen d5 u8 buy20 α10", { d: 0.05, u: 0.08, buyFrac: 0.20, refAlpha: 0.10 }]]) {
+  const H = { ...base, ...over };
+  for (const [g, cs] of Object.entries(groups)) {
+    const rs = cs.map((c) => ({ h: simHeart(c, H), n: simHeart(c, H, { heart: false }) })).filter((x) => x.h);
+    const surv = rs.filter((x) => x.h.minVault > 0.2 * base.capital).length / rs.length;
+    console.log(`${label.padEnd(30)} ${g.padEnd(9)} survive ${fmt(surv * 100, 0)}% | vault end med ×${fmt(pct(rs.map((x) => x.h.vault / base.capital), 0.5), 2)} | share ${fmt(pct(rs.map((x) => x.h.share), 0.5) * 100, 2)}% | trades dip/sell/quiet ${rs.reduce((s, x) => s + x.h.trades.DIP_BUY, 0)}/${rs.reduce((s, x) => s + x.h.trades.STRENGTH_SELL, 0)}/${rs.reduce((s, x) => s + x.h.trades.QUIET, 0)} | burned ${fmt(rs.reduce((s, x) => s + x.h.burned, 0) / 1e6, 2)}M`);
+  }
+}
