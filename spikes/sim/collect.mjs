@@ -5,8 +5,8 @@ import { PublicKey } from "@solana/web3.js";
 import * as P from "@pump-fun/pump-sdk";
 import fs from "node:fs";
 
-const SIG_RPC = "https://api.mainnet-beta.solana.com";
-const TX_RPC = "https://solana-rpc.publicnode.com";
+const SIG_RPC = process.env.HELIUS_RPC_URL ?? "https://api.mainnet-beta.solana.com";
+const TX_RPC = process.env.HELIUS_RPC_URL ?? "https://solana-rpc.publicnode.com";
 const WINDOW_H = Number(process.env.WINDOW_H ?? 3);
 const CAP = Number(process.env.CAP ?? 600);
 const RPS = Number(process.env.RPS ?? 4);
@@ -27,7 +27,7 @@ fs.mkdirSync("data", { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lastBy = {};
-async function rpc(method, params, RPC = SIG_RPC, rps = 3) {
+async function rpc(method, params, RPC = SIG_RPC, rps = 20) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const key = RPC; const lastT = lastBy[key] ?? 0; const wait = lastT + 1000 / rps - Date.now(); if (wait > 0) await sleep(wait); lastBy[key] = Date.now();
     try {
@@ -68,7 +68,7 @@ for (const c of coins) {
   const trades = []; let fallback = 0, missing = 0;
   for (const s of inWin) {
     const params = [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }];
-    let tx = await rpc("getTransaction", params, TX_RPC, 10);
+    let tx = await rpc("getTransaction", params, TX_RPC, 25);
     if (!tx) { tx = await rpc("getTransaction", params, SIG_RPC, 1.5); fallback++; }
     if (!tx) missing++;
     for (const d of events(tx?.meta?.logMessages ?? [])) if (d.mint === c.mint) trades.push(d);

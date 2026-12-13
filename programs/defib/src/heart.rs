@@ -52,11 +52,11 @@ pub fn isqrt(n: u128) -> u128 {
     }
 }
 
-fn token_balance(acc: &AccountView) -> u64 {
+pub(crate) fn token_balance(acc: &AccountView) -> u64 {
     acc.try_borrow().ok().and_then(|d| d.get(64..72).map(|b| u64::from_le_bytes(b.try_into().unwrap()))).unwrap_or(0)
 }
 
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     #[cfg(any(target_os = "solana", target_arch = "bpf"))]
     unsafe { pinocchio::syscalls::sol_log_(msg.as_ptr(), msg.len() as u64) };
     #[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
@@ -111,7 +111,8 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     if last_price > 0 && price.abs_diff(last_price) * 1_000 > last_price { last_move_ts = now; }
 
     let rent = Rent::get()?;
-    let keep = rent.try_minimum_balance(0)? + rent.try_minimum_balance(170)?; // vault base + its ATA
+    // vault base + its ATA + buffer for accounts pump creates for a new buyer (≈0.00095 SOL)
+    let keep = rent.try_minimum_balance(0)? + rent.try_minimum_balance(170)? + crate::launch::TRADE_BUFFER;
     let avail = vault.lamports().saturating_sub(keep);
     let tokens = token_balance(hata);
     let cooled = slot.saturating_sub(last_trade_slot) >= p.cooldown_slots as u64;
@@ -231,7 +232,7 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     Ok(())
 }
 
-fn cpi_slice(program: &Address, data: &[u8], accs: &[AccountView], signer: &Address, seeds: &[Seed]) -> ProgramResult {
+pub(crate) fn cpi_slice(program: &Address, data: &[u8], accs: &[AccountView], signer: &Address, seeds: &[Seed]) -> ProgramResult {
     let metas: Vec<InstructionAccount> = accs.iter()
         .map(|a| InstructionAccount::new(a.address(), a.is_writable(), a.is_signer() || a.address() == signer))
         .collect();

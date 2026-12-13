@@ -329,7 +329,7 @@ fn heart_dip_buy_burn_strength_sell_quiet() {
     launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
     let mint = t.mint.pubkey();
     let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
-    let keep = t.svm.minimum_balance_for_rent_exemption(0) + t.svm.minimum_balance_for_rent_exemption(170);
+    let keep = t.svm.minimum_balance_for_rent_exemption(0) + t.svm.minimum_balance_for_rent_exemption(170) + 3_000_000;
 
     trader_buy(&mut t, 3 * SOL);
     warp(&mut t, 10, 5);
@@ -381,7 +381,7 @@ fn heart_quiet_trade_after_silence() {
     println!("{log}");
     assert!(log.contains("heart:QUIET"), "{log}");
     assert!(hs_u64(&t, 107) == 1, "quiet counter");
-    let keep = t.svm.minimum_balance_for_rent_exemption(0) + t.svm.minimum_balance_for_rent_exemption(170);
+    let keep = t.svm.minimum_balance_for_rent_exemption(0) + t.svm.minimum_balance_for_rent_exemption(170) + 3_000_000;
     assert!(t.svm.get_balance(&heart).unwrap() >= keep);
 }
 
@@ -410,4 +410,59 @@ fn heart_rejects_foreign_accounts_and_respects_pause() {
     let ix = Instruction::new_with_bytes(t.pid, &[3, 1], vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
     send(&mut t.svm, &[ix], &[&op]).unwrap();
     assert!(tick(&mut t, 1).unwrap_err().contains("Custom(6004)"));
+}
+
+// ---------------- burn_defib ----------------
+fn burn_ix(t: &T, tweak: impl Fn(&mut Vec<AccountMeta>)) -> Instruction {
+    let mint = t.mint.pubkey();
+    let burn = pda(&[b"burn"], &t.pid);
+    let mut m = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(burn, false), AccountMeta::new(mint, false), AccountMeta::new(ata_of(&burn, &mint), false),
+        AccountMeta::new_readonly(a(t.f["ixs"]["createV2"]["keys"][2]["pubkey"].as_str().unwrap()), false),
+        AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)];
+    m.extend(seg_signer(t, "burnAta", &Address::default()));
+    m.extend(seg_signer(t, "burnBuy", &Address::default()));
+    m.push(AccountMeta::new_readonly(ATA, false));
+    tweak(&mut m);
+    Instruction::new_with_bytes(t.pid, &[9, 1], m)
+}
+fn supply(t: &T) -> u64 { u64::from_le_bytes(t.svm.get_account(&t.mint.pubkey()).unwrap().data[36..44].try_into().unwrap()) }
+
+#[test]
+fn burn_defib_buys_and_burns_only_the_set_defib_mint() {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique()); // this coin plays $DEFIB
+    let burn = pda(&[b"burn"], &t.pid);
+    let rent0 = t.svm.minimum_balance_for_rent_exemption(0);
+    let crank = t.crank.insecure_clone();
+    // burn vault gets its 20% share (simulated)
+    let bal = t.svm.get_balance(&burn).unwrap();
+    t.svm.set_account(burn, Account { lamports: bal + SOL / 10, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    // $DEFIB not set yet → refused
+    let ix = burn_ix(&t, |_| {});
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]).unwrap_err().contains("Custom(6007)"));
+    let op = t.op.insecure_clone();
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], t.mint.pubkey().as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    // attacker as buyer → refused, vault untouched
+    let before = t.svm.get_balance(&burn).unwrap();
+    let att = Keypair::new().pubkey();
+    let ix = burn_ix(&t, |m| m[8 + 6 + 6].pubkey = att);
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]).is_err());
+    assert_eq!(t.svm.get_balance(&burn).unwrap(), before);
+    // real burn
+    let s0 = supply(&t);
+    let tx = Transaction::new(&[&crank], Message::new(&[solana_compute_budget(1_400_000), burn_ix(&t, |_| {})], Some(&crank.pubkey())), t.svm.latest_blockhash());
+    let meta = t.svm.send_transaction(tx).map_err(|f| f.meta.logs.join("\n")).unwrap();
+    t.svm.expire_blockhash();
+    let line = meta.logs.iter().find(|l| l.contains("burn:")).cloned().unwrap();
+    println!("{line}  CU={}", meta.compute_units_consumed);
+    let s1 = supply(&t);
+    assert!(s1 < s0, "supply decreased: {s0} → {s1}");
+    assert_eq!(u64::from_le_bytes(t.svm.get_account(&ata_of(&burn, &t.mint.pubkey())).unwrap().data[64..72].try_into().unwrap()), 0, "nothing left unburned");
+    assert!(t.svm.get_balance(&burn).unwrap() >= rent0, "vault stays rent-exempt");
+    // vault now below the minimum → refused (no dust trades)
+    let ix = burn_ix(&t, |_| {});
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]).unwrap_err().contains("Custom(6011)"));
 }

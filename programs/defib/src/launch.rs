@@ -32,6 +32,8 @@ pub const N_ATA: usize = 6;
 pub const N_BUY: usize = 18;
 const N_FIXED: usize = 9;
 
+/// Extra lamports a buyer must hold beyond the trade: pump creates per-user accounts on first buy.
+pub const TRADE_BUFFER: u64 = 3_000_000;
 pub const HEART_HEART_BPS: u16 = 8_000;
 pub const HEART_BURN_BPS: u16 = 2_000;
 pub const SEED_HEART: &[u8] = b"heart";
