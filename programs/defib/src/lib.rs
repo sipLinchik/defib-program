@@ -10,6 +10,7 @@
 #![allow(clippy::manual_range_contains)]
 
 pub mod charge;
+pub mod airdrop;
 pub mod error;
 pub mod launch;
 pub mod state;
@@ -39,6 +40,7 @@ pub enum Ix {
     SyncCharge = 4,
     DischargeBegin = 5,
     DischargeLaunch = 6,
+    Airdrop = 7,
 }
 
 pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -51,6 +53,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         4 => sync_charge(program_id, accounts),
         5 => discharge_begin(program_id, accounts, rest),
         6 => launch::discharge_launch(program_id, accounts, rest),
+        7 => airdrop::airdrop(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

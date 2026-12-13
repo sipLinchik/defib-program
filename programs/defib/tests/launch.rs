@@ -76,12 +76,14 @@ fn setup() -> T {
     T { svm, f, pid, auth, op, sel, crank, mint }
 }
 
-fn begin(t: &mut T, charge_sol: u64) {
+fn begin(t: &mut T, charge_sol: u64) { begin_with(t, charge_sol, Address::new_unique(), [9u8; 32]); }
+
+fn begin_with(t: &mut T, charge_sol: u64, original: Address, root: [u8; 32]) {
     let charge = pda(&[b"charge"], &t.pid);
     let rent0 = t.svm.minimum_balance_for_rent_exemption(0);
     t.svm.set_account(charge, Account { lamports: rent0 + charge_sol, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
     let mut d = vec![5u8];
-    d.extend(Address::new_unique().as_ref()); d.extend([7u8; 32]); d.extend([9u8; 32]);
+    d.extend(original.as_ref()); d.extend([7u8; 32]); d.extend(root);
     for s in [&b"GATO Reborn"[..], &b"GATOREBORN"[..], &b"https://usedefib.com/meta/0.json"[..]] { d.push(s.len() as u8); d.extend(s); }
     let n0 = 0u64.to_le_bytes();
     let ix = Instruction::new_with_bytes(t.pid, &d, vec![
@@ -176,4 +178,88 @@ fn launch_rejects_foreign_programs_and_accounts() {
 fn solana_compute_budget(units: u32) -> Instruction {
     let mut d = vec![2u8]; d.extend(units.to_le_bytes());
     Instruction::new_with_bytes(Address::from_str_const("ComputeBudget111111111111111111111111111111"), &d, vec![])
+}
+
+// ---------------- airdrop ----------------
+use sha2::{Digest, Sha256};
+const SPL: Address = Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const T22: Address = Address::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+const ATA: Address = Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+
+fn list_bytes(rs: &[(Address, u16)]) -> Vec<u8> {
+    let mut v = vec![rs.len() as u8];
+    for (a, b) in rs { v.extend(a.as_ref()); v.extend(b.to_le_bytes()); }
+    v
+}
+fn holding(svm: &mut LiteSVM, original: &Address, owner: &Address, amount: u64) -> Address {
+    let acc = Address::new_unique();
+    let mut d = vec![0u8; 165];
+    d[0..32].copy_from_slice(original.as_ref()); d[32..64].copy_from_slice(owner.as_ref());
+    d[64..72].copy_from_slice(&amount.to_le_bytes()); d[108] = 1;
+    svm.set_account(acc, Account { lamports: 2_039_280, data: d, owner: SPL, executable: false, rent_epoch: 0 }).unwrap();
+    acc
+}
+fn ata_of(owner: &Address, mint: &Address) -> Address { Address::find_program_address(&[owner.as_ref(), T22.as_ref(), mint.as_ref()], &ATA).0 }
+
+fn airdrop_ix(t: &T, list: &[(Address, u16)], holdings: &[Address]) -> Instruction {
+    let n0 = 0u64.to_le_bytes();
+    let mint = t.mint.pubkey();
+    let escrow = pda(&[b"escrow", &n0], &t.pid);
+    let mut metas = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(pda(&[b"rebirth", &n0], &t.pid), false), AccountMeta::new(escrow, false),
+        AccountMeta::new_readonly(mint, false), AccountMeta::new(ata_of(&escrow, &mint), false),
+        AccountMeta::new(pda(&[b"heart", mint.as_ref()], &t.pid), false), AccountMeta::new_readonly(T22, false),
+        AccountMeta::new_readonly(ATA, false), AccountMeta::new_readonly(SYSTEM, false)];
+    for ((o, _), h) in list.iter().zip(holdings) {
+        metas.push(AccountMeta::new_readonly(*o, false)); metas.push(AccountMeta::new(ata_of(o, &mint), false)); metas.push(AccountMeta::new_readonly(*h, false));
+    }
+    let mut d = vec![7u8]; d.extend(list_bytes(list));
+    Instruction::new_with_bytes(t.pid, &d, metas)
+}
+
+fn launched(t: &mut T, list: &[(Address, u16)], original: Address) {
+    let root: [u8; 32] = Sha256::digest(list_bytes(list)).into();
+    begin_with(t, SOL / 2, original, root);
+    let ix = launch_ix(t, |_| {});
+    let (crank, mint) = (t.crank.insecure_clone(), t.mint.insecure_clone());
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap();
+}
+
+#[test]
+fn airdrop_follows_committed_list_to_real_holders() {
+    let mut t = setup();
+    let original = Address::new_unique();
+    let rs: Vec<(Address, u16)> = vec![(Address::new_unique(), 5_000), (Address::new_unique(), 3_000), (Address::new_unique(), 2_000)];
+    launched(&mut t, &rs, original);
+    let holds: Vec<Address> = rs.iter().map(|(o, _)| holding(&mut t.svm, &original, o, 1_000)).collect();
+    let crank = t.crank.insecure_clone();
+    let mint = t.mint.pubkey();
+    let escrow = pda(&[b"escrow", &0u64.to_le_bytes()], &t.pid);
+    let total = u64::from_le_bytes(t.svm.get_account(&ata_of(&escrow, &mint)).unwrap().data[64..72].try_into().unwrap());
+    let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
+    let heart0 = t.svm.get_balance(&heart).unwrap();
+
+    // tampered list (different shares) → rejected
+    let mut bad = rs.clone(); bad[0].1 = 7_000; bad[2].1 = 0;
+    assert!({ let ix = airdrop_ix(&t, &bad, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap_err().contains("Custom(6007)"));
+    // swapped recipient (attacker) → rejected by root
+    let mut swapped = rs.clone(); swapped[1].0 = Address::new_unique();
+    let mut h2 = holds.clone(); h2[1] = holding(&mut t.svm, &original, &swapped[1].0, 1);
+    assert!({ let ix = airdrop_ix(&t, &swapped, &h2); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap_err().contains("Custom(6007)"));
+    // recipient whose "holding" is of another coin → rejected
+    let mut h3 = holds.clone(); h3[2] = holding(&mut t.svm, &Address::new_unique(), &rs[2].0, 1_000);
+    assert!({ let ix = airdrop_ix(&t, &rs, &h3); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap_err().contains("Custom(6007)"));
+
+    let cu = { let ix = airdrop_ix(&t, &rs, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap();
+    println!("airdrop(3) CU = {cu}");
+    let got: Vec<u64> = rs.iter().map(|(o, _)| u64::from_le_bytes(t.svm.get_account(&ata_of(o, &mint)).unwrap().data[64..72].try_into().unwrap())).collect();
+    assert_eq!(got.iter().sum::<u64>(), total, "all tokens distributed");
+    assert_eq!(got[0], total / 2);
+    assert_eq!(got[1], total * 3 / 10);
+    assert_eq!(t.svm.get_balance(&escrow).unwrap_or(0), 0, "escrow emptied");
+    assert!(t.svm.get_balance(&heart).unwrap() > heart0, "unused reserve went to the heart");
+    assert_eq!(t.svm.get_account(&pda(&[b"rebirth", &0u64.to_le_bytes()], &t.pid)).unwrap().data[4], 5, "stage Done");
+    // replay
+    assert!({ let ix = airdrop_ix(&t, &rs, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap_err().contains("Custom(6013)"));
 }
