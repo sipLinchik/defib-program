@@ -263,3 +263,151 @@ fn airdrop_follows_committed_list_to_real_holders() {
     // replay
     assert!({ let ix = airdrop_ix(&t, &rs, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap_err().contains("Custom(6013)"));
 }
+
+// ---------------- heart_tick on the real curve ----------------
+use solana_clock::Clock;
+
+fn warp(t: &mut T, slots: u64, secs: i64) {
+    let mut c: Clock = t.svm.get_sysvar();
+    c.slot += slots; c.unix_timestamp += secs;
+    t.svm.set_sysvar(&c);
+    t.svm.warp_to_slot(c.slot);
+}
+fn seg_signer(t: &T, name: &str, signer: &Address) -> Vec<AccountMeta> {
+    t.f["ixs"][name]["keys"].as_array().unwrap().iter().map(|k| {
+        let p = a(k["pubkey"].as_str().unwrap());
+        AccountMeta { pubkey: p, is_signer: k["signer"].as_bool().unwrap() && &p == signer, is_writable: k["writable"].as_bool().unwrap() }
+    }).collect()
+}
+fn trader(t: &T) -> Keypair { kp(t.f["traderSecret"].as_str().unwrap()) }
+fn trader_buy(t: &mut T, lamports: u64) {
+    let tr = trader(t);
+    t.svm.airdrop(&tr.pubkey(), lamports + SOL).unwrap();
+    let ata = Instruction::new_with_bytes(ATA, &[1], seg_signer(t, "traderAta", &tr.pubkey()));
+    let mut d = vec![56, 252, 116, 8, 158, 223, 205, 95]; d.extend(lamports.to_le_bytes()); d.extend(1u64.to_le_bytes()); d.extend([0u8, 0]);
+    let buy = Instruction::new_with_bytes(a("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"), &d, seg_signer(t, "traderBuy", &tr.pubkey()));
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), ata, buy], &[&tr]).unwrap();
+}
+fn trader_tokens(t: &T) -> u64 { t.svm.get_account(&a(t.f["traderAta"].as_str().unwrap())).map(|x| u64::from_le_bytes(x.data[64..72].try_into().unwrap())).unwrap_or(0) }
+fn trader_sell(t: &mut T, tokens: u64) {
+    let tr = trader(t);
+    let mut d = vec![51, 230, 133, 164, 1, 127, 131, 173]; d.extend(tokens.to_le_bytes()); d.extend(0u64.to_le_bytes());
+    let sell = Instruction::new_with_bytes(a("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"), &d, seg_signer(t, "traderSell", &tr.pubkey()));
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), sell], &[&tr]).unwrap();
+}
+fn tick_ix(t: &T, mode: u8, tweak: impl Fn(&mut Vec<AccountMeta>)) -> Instruction {
+    let mint = t.mint.pubkey();
+    let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
+    let mut m = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(pda(&[b"heart_state", mint.as_ref()], &t.pid), false), AccountMeta::new(heart, false),
+        AccountMeta::new(mint, false), AccountMeta::new(ata_of(&heart, &mint), false),
+        AccountMeta::new_readonly(a(t.f["ixs"]["createV2"]["keys"][2]["pubkey"].as_str().unwrap()), false),
+        AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)];
+    if mode == 1 { m.extend(seg_signer(t, "heartAta", &Address::default())); m.extend(seg_signer(t, "heartBuy", &Address::default())); m.push(AccountMeta::new_readonly(ATA, false)); }
+    else { m.extend(seg_signer(t, "heartSell", &Address::default())); }
+    tweak(&mut m);
+    Instruction::new_with_bytes(t.pid, &[8, mode], m)
+}
+fn tick(t: &mut T, mode: u8) -> Result<String, String> {
+    let ix = tick_ix(t, mode, |_| {});
+    let crank = t.crank.insecure_clone();
+    let tx = Transaction::new(&[&crank], Message::new(&[solana_compute_budget(1_400_000), ix], Some(&crank.pubkey())), t.svm.latest_blockhash());
+    let r = t.svm.send_transaction(tx).map(|m| m.logs.iter().find(|l| l.contains("heart:")).cloned().unwrap_or_default())
+        .map_err(|f| format!("{:?}\n{}", f.err, f.meta.logs.join("\n")));
+    t.svm.expire_blockhash();
+    r
+}
+fn hs_u64(t: &T, o: usize) -> u64 {
+    let mint = t.mint.pubkey();
+    u64::from_le_bytes(t.svm.get_account(&pda(&[b"heart_state", mint.as_ref()], &t.pid)).unwrap().data[o..o + 8].try_into().unwrap())
+}
+
+#[test]
+fn heart_dip_buy_burn_strength_sell_quiet() {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
+    let mint = t.mint.pubkey();
+    let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
+    let keep = t.svm.minimum_balance_for_rent_exemption(0) + t.svm.minimum_balance_for_rent_exemption(170);
+
+    trader_buy(&mut t, 3 * SOL);
+    warp(&mut t, 10, 5);
+    assert_eq!(tick(&mut t, 1).unwrap(), "", "first tick only observes (sets ref)");
+    let crank_before = t.svm.get_balance(&t.crank.pubkey()).unwrap();
+
+    // dump → dip
+    warp(&mut t, 10, 5);
+    let tk = trader_tokens(&t); trader_sell(&mut t, tk * 6 / 10);
+    let e = tick(&mut t, 2).unwrap_err();
+    assert!(e.contains("Custom(6014)"), "decision is BUY, sell segment rejected: {e}");
+    let log = tick(&mut t, 1).unwrap();
+    println!("{log}");
+    assert!(log.contains("heart:DIP_BUY"), "{log}");
+    assert!(hs_u64(&t, 115) > 0, "burned tokens recorded");
+    let heart_tokens = u64::from_le_bytes(t.svm.get_account(&ata_of(&heart, &mint)).unwrap().data[64..72].try_into().unwrap());
+    assert!(heart_tokens > 0);
+    let crank_after = t.svm.get_balance(&t.crank.pubkey()).unwrap();
+    assert!(crank_after + 5_000 >= crank_before + 10_000 - 5_000, "crank compensated (net of its tx fee)");
+    // immediate repeat: cooldown → observation only
+    assert_eq!(tick(&mut t, 1).unwrap(), "");
+
+    // pump → strength sell
+    warp(&mut t, 10, 5);
+    trader_buy(&mut t, 4 * SOL);
+    let v0 = t.svm.get_balance(&heart).unwrap();
+    let log = tick(&mut t, 2).unwrap();
+    println!("{log}");
+    assert!(log.contains("heart:STRENGTH_SELL"), "{log}");
+    assert!(t.svm.get_balance(&heart).unwrap() > v0, "sell refilled SOL");
+
+    // silence while the price is still far above ref: strength keeps priority over quiet
+    warp(&mut t, 500, 400);
+    let log = tick(&mut t, 2).unwrap();
+    assert!(log.contains("heart:STRENGTH_SELL"), "{log}");
+    assert!(t.svm.get_balance(&heart).unwrap() >= keep, "vault never below its reserve");
+}
+
+#[test]
+fn heart_quiet_trade_after_silence() {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
+    let heart = pda(&[b"heart", t.mint.pubkey().as_ref()], &t.pid);
+    trader_buy(&mut t, SOL);
+    warp(&mut t, 10, 5);
+    assert_eq!(tick(&mut t, 1).unwrap(), "");      // ref = price
+    warp(&mut t, 500, 400);                        // 400 s of silence > quiet_secs (75)
+    let log = tick(&mut t, 1).unwrap();            // heart holds no tokens yet → quiet buy
+    println!("{log}");
+    assert!(log.contains("heart:QUIET"), "{log}");
+    assert!(hs_u64(&t, 107) == 1, "quiet counter");
+    let keep = t.svm.minimum_balance_for_rent_exemption(0) + t.svm.minimum_balance_for_rent_exemption(170);
+    assert!(t.svm.get_balance(&heart).unwrap() >= keep);
+}
+
+#[test]
+fn heart_rejects_foreign_accounts_and_respects_pause() {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
+    let mint = t.mint.pubkey();
+    let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
+    trader_buy(&mut t, 3 * SOL);
+    warp(&mut t, 10, 5);
+    tick(&mut t, 1).unwrap();
+    warp(&mut t, 10, 5);
+    let tk = trader_tokens(&t); trader_sell(&mut t, tk * 6 / 10);
+    let before = t.svm.get_balance(&heart).unwrap();
+    let crank = t.crank.insecure_clone();
+    let att = Keypair::new().pubkey();
+    for (i, label) in [(9 + 6 + 6, "buyer = attacker"), (6, "fake curve"), (5, "foreign heart ATA"), (3, "foreign vault")] {
+        let ix = tick_ix(&t, 1, |m| m[i].pubkey = att);
+        let r = send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]);
+        assert!(r.is_err(), "{label} must fail");
+    }
+    assert_eq!(t.svm.get_balance(&heart).unwrap(), before, "heart vault untouched by rejected ticks");
+    // pause
+    let op = t.op.insecure_clone();
+    let ix = Instruction::new_with_bytes(t.pid, &[3, 1], vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    assert!(tick(&mut t, 1).unwrap_err().contains("Custom(6004)"));
+}

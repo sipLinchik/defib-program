@@ -36,9 +36,25 @@ const ataIx = createAssociatedTokenAccountIdempotentInstruction(escrow, ata, esc
 const buy = await sdk.getBuyInstructionRaw({ user: escrow, mint, creator: sharing, amount: new BN(1), solAmount: new BN(1),
   tokenProgram: TOKEN_2022_PROGRAM_ID, feeRecipient: G.feeRecipients[0], buybackFeeRecipient: G.buybackFeeRecipients[0] });
 
+const heartAta = getAssociatedTokenAddressSync(mint, heart, true, TOKEN_2022_PROGRAM_ID);
+const heartAtaIx = createAssociatedTokenAccountIdempotentInstruction(heart, heartAta, heart, mint, TOKEN_2022_PROGRAM_ID);
+const heartBuy = await sdk.getBuyInstructionRaw({ user: heart, mint, creator: sharing, amount: new BN(1), solAmount: new BN(1),
+  tokenProgram: TOKEN_2022_PROGRAM_ID, feeRecipient: G.feeRecipients[0], buybackFeeRecipient: G.buybackFeeRecipients[0] });
+const heartSell = await sdk.getSellInstructionRaw({ user: heart, mint, creator: sharing, amount: new BN(1), solAmount: new BN(0),
+  tokenProgram: TOKEN_2022_PROGRAM_ID, feeRecipient: G.feeRecipients[0], buybackFeeRecipient: G.buybackFeeRecipients[0] });
+const traderKp = Keypair.fromSeed(seed("defib-test-trader"));
+const trader = traderKp.publicKey;
+const traderAta = getAssociatedTokenAddressSync(mint, trader, false, TOKEN_2022_PROGRAM_ID);
+const traderAtaIx = createAssociatedTokenAccountIdempotentInstruction(trader, traderAta, trader, mint, TOKEN_2022_PROGRAM_ID);
+const traderBuy = await sdk.getBuyInstructionRaw({ user: trader, mint, creator: sharing, amount: new BN(1), solAmount: new BN(1),
+  tokenProgram: TOKEN_2022_PROGRAM_ID, feeRecipient: G.feeRecipients[0], buybackFeeRecipient: G.buybackFeeRecipients[0] });
+const traderSell = await sdk.getSellInstructionRaw({ user: trader, mint, creator: sharing, amount: new BN(1), solAmount: new BN(0),
+  tokenProgram: TOKEN_2022_PROGRAM_ID, feeRecipient: G.feeRecipients[0], buybackFeeRecipient: G.buybackFeeRecipients[0] });
 const keys = (ix) => ({ program: ix.programId.toBase58(), data: ix.data.toString("hex"),
   keys: ix.keys.map((k) => ({ pubkey: k.pubkey.toBase58(), signer: k.isSigner, writable: k.isWritable })) });
-const ixs = { createV2: keys(createV2), createSharing: keys(createSharing), updateShares: keys(updateShares), ata: keys(ataIx), buy: keys(buy) };
+const ixs = { createV2: keys(createV2), createSharing: keys(createSharing), updateShares: keys(updateShares), ata: keys(ataIx), buy: keys(buy),
+  heartAta: keys(heartAtaIx), heartBuy: keys(heartBuy), heartSell: keys(heartSell),
+  traderAta: keys(traderAtaIx), traderBuy: keys(traderBuy), traderSell: keys(traderSell) };
 
 const all = [...new Set(Object.values(ixs).flatMap((i) => i.keys.map((k) => k.pubkey)))];
 const accounts = {};
@@ -49,7 +65,7 @@ for (let i = 0; i < all.length; i += 100) {
 }
 const out = { programId: pid.toBase58(), programSecret: Buffer.from(programKp.secretKey).toString("hex"),
   mint: mint.toBase58(), mintSecret: Buffer.from(mintKp.secretKey).toString("hex"), escrow: escrow.toBase58(), heart: heart.toBase58(),
-  burn: burn.toBase58(), sharing: sharing.toBase58(), escrowAta: ata.toBase58(), fetchedAt: new Date().toISOString(), ixs, accounts };
+  burn: burn.toBase58(), sharing: sharing.toBase58(), escrowAta: ata.toBase58(), heartAta: heartAta.toBase58(), traderSecret: Buffer.from(traderKp.secretKey).toString("hex"), traderAta: traderAta.toBase58(), fetchedAt: new Date().toISOString(), ixs, accounts };
 fs.mkdirSync("../../programs/defib/tests/fixtures", { recursive: true });
 fs.writeFileSync("../../programs/defib/tests/fixtures/launch.json", JSON.stringify(out, null, 1));
 console.log("keys", all.length, "existing accounts", Object.keys(accounts).length,

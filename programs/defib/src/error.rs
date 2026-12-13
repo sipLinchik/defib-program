@@ -32,6 +32,8 @@ pub enum DefibError {
     BadProgram = 6012,
     /// Rebirth is not in the stage this instruction expects.
     WrongStage = 6013,
+    /// heart_tick: the program's decision needs the other account segment (1 = buy, 2 = sell).
+    HeartModeMismatch = 6014,
 }
 
 impl From<DefibError> for ProgramError {

@@ -12,6 +12,7 @@
 pub mod charge;
 pub mod airdrop;
 pub mod error;
+pub mod heart;
 pub mod launch;
 pub mod state;
 pub mod sys;
@@ -41,6 +42,7 @@ pub enum Ix {
     DischargeBegin = 5,
     DischargeLaunch = 6,
     Airdrop = 7,
+    HeartTick = 8,
 }
 
 pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -54,6 +56,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         5 => discharge_begin(program_id, accounts, rest),
         6 => launch::discharge_launch(program_id, accounts, rest),
         7 => airdrop::airdrop(program_id, accounts, rest),
+        8 => heart::heart_tick(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
