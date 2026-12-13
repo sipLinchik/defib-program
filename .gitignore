@@ -1,0 +1,13 @@
+**/target/
+**/node_modules
+spikes/sim/data/
+spikes/sim/*.log
+spikes/sim/live.jsonl
+spikes/sim/results.json
+spikes/sim/dbg*.mjs
+spikes/sim/probe.mjs
+spikes/cpi-test/probe.mjs
+spikes/cpi-test/dbg.mjs
+spikes/cpi-test/global.mjs
+*.keypair.json
+*-keypair.json
