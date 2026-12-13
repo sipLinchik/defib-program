@@ -56,8 +56,11 @@ keys, forged PDAs/pools/programs, replays and pause.
 ```bash
 solana-verify verify-from-repo -u https://api.mainnet-beta.solana.com \
   --program-id H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP \
-  https://github.com/sipLinchik/defib-program --library-name defib --mount-path programs/defib
+  https://github.com/sipLinchik/defib-program --library-name defib \
+  --base-image solanafoundation/solana-verifiable-build:4.4.2
 ```
+Status (OtterSec): https://verify.osec.io/status/H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP —
+on-chain executable hash `4ceb85b7d8ef48013fb078799dce23974e55362cf836929946e76680ed6f1e7d`.
 
 ## Upgrades
 pump.fun changes the account lists of its instructions from time to time, so the program is not frozen. Upgrades
