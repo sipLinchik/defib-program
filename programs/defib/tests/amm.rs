@@ -36,7 +36,7 @@ fn params() -> Vec<u8> {
     v
 }
 
-struct T { svm: LiteSVM, f: serde_json::Value, pid: Address, crank: Keypair, mint: Address, op: Keypair }
+struct T { svm: LiteSVM, f: serde_json::Value, pid: Address, crank: Keypair, mint: Address, op: Keypair, sel: Keypair }
 
 fn send(svm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair]) -> Result<String, String> {
     let tx = Transaction::new(signers, Message::new(ixs, Some(&signers[0].pubkey())), svm.latest_blockhash());
@@ -77,7 +77,7 @@ fn setup() -> T {
     let heart = pda(&[b"heart", mint.as_ref()], &pid);
     svm.set_account(heart, Account { lamports: SOL, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
     svm.airdrop(&op.pubkey(), SOL).unwrap();
-    T { svm, f, pid, crank, mint, op }
+    T { svm, f, pid, crank, mint, op, sel }
 }
 
 fn keys(v: &serde_json::Value) -> Vec<AccountMeta> {
@@ -174,4 +174,62 @@ fn burn_defib_on_pumpswap_after_migration() {
     let s1 = supply(&t.svm);
     assert!(s1 < s0, "supply burned: {s0} → {s1}");
     assert_eq!(u64::from_le_bytes(t.svm.get_account(&bata).unwrap().data[64..72].try_into().unwrap()), 0);
+}
+
+#[test]
+fn escrow_swaps_charge_on_pumpswap_for_a_quoted_rebirth() {
+    let mut t = setup();
+    let e: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/amm-escrow.json")).unwrap()).unwrap();
+    for (k, v) in e["accounts"].as_object().unwrap() {
+        if t.svm.get_account(&a(k)).is_some() { continue; }
+        let data = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        t.svm.set_account(a(k), Account { lamports: v["lamports"].as_u64().unwrap(), data, owner: a(v["owner"].as_str().unwrap()), executable: false, rent_epoch: 0 }).unwrap();
+    }
+    let pool = a(t.f["pool"].as_str().unwrap());
+    let (crank, op, sel) = (t.crank.insecure_clone(), t.op.insecure_clone(), t.sel.insecure_clone());
+    let config = pda(&[b"config"], &t.pid);
+    // this migrated coin plays the buyback token; rebirths launch quoted in it
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], t.mint.as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(config, false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let mut d = vec![11u8]; d.extend(2u64.to_le_bytes());
+    send(&mut t.svm, &[Instruction::new_with_bytes(t.pid, &d, vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(config, false)])], &[&op]).unwrap();
+    // Rebirth #0 begun with 0.3 SOL of charge
+    let (charge, n0) = (pda(&[b"charge"], &t.pid), 0u64.to_le_bytes());
+    let (rebirth, escrow) = (pda(&[b"rebirth", &n0], &t.pid), pda(&[b"escrow", &n0], &t.pid));
+    assert_eq!(escrow, a(e["escrow"].as_str().unwrap()));
+    let rent0 = t.svm.minimum_balance_for_rent_exemption(0);
+    t.svm.set_account(charge, Account { lamports: rent0 + 3 * SOL / 10, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    let mut d = vec![5u8]; d.extend(Address::new_unique().as_ref()); d.extend([7u8; 32]); d.extend([9u8; 32]);
+    for x in [&b"Lab Reborn"[..], &b"LABRB"[..], &b"https://usedefib.com/meta/x.json"[..]] { d.push(x.len() as u8); d.extend(x); }
+    send(&mut t.svm, &[Instruction::new_with_bytes(t.pid, &d, vec![AccountMeta::new(crank.pubkey(), true), AccountMeta::new_readonly(sel.pubkey(), true),
+        AccountMeta::new(config, false), AccountMeta::new(charge, false), AccountMeta::new(rebirth, false), AccountMeta::new(escrow, false),
+        AccountMeta::new_readonly(SYSTEM, false)])], &[&crank, &sel]).unwrap();
+    let eata = Address::find_program_address(&[escrow.as_ref(), SPL.as_ref(), t.mint.as_ref()], &ATA).0;
+    let b = e["escrowBuy"].as_array().unwrap();
+    let n = b[4]["keys"].as_array().unwrap().len() as u8;
+    let mk = |pool: Address| {
+        let mut m = vec![AccountMeta::new(crank.pubkey(), true), AccountMeta::new_readonly(config, false), AccountMeta::new(rebirth, false),
+            AccountMeta::new(escrow, false), AccountMeta::new(t.mint, false), AccountMeta::new(eata, false), AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(SPL, false)];
+        for ix in [&b[0], &b[3], &b[4]] { m.extend(keys(ix)); }
+        m.push(AccountMeta::new_readonly(ATA, false));
+        Instruction::new_with_bytes(t.pid, &[12, 3, n], m)
+    };
+    let esc0 = t.svm.get_account(&escrow).unwrap().lamports;
+    let ix = mk(Address::new_unique());
+    assert!(send(&mut t.svm, &[cb(1_400_000), ix], &[&crank]).is_err(), "foreign pool rejected");
+    assert_eq!(t.svm.get_account(&escrow).unwrap().lamports, esc0);
+    let ix = mk(pool);
+    send(&mut t.svm, &[cb(1_400_000), ix], &[&crank]).expect("escrow swap on PumpSwap");
+    assert_eq!(t.svm.get_account(&rebirth).unwrap().data[4], 6, "stage QuoteReady");
+    let got = u64::from_le_bytes(t.svm.get_account(&eata).unwrap().data[64..72].try_into().unwrap());
+    assert!(got > 0, "escrow holds the buyback token");
+    // the escrow kept exactly: base + airdrop reserve + launch reserve + its token account + trade buffer
+    let rent = |n: usize| t.svm.minimum_balance_for_rent_exemption(n);
+    let keep = rent(0) + 10 * rent(170) + 20_000_000 + rent(170) + 3_000_000;
+    let left = t.svm.get_account(&escrow).unwrap().lamports;
+    assert!(left <= keep && left + 5_000_000 >= keep, "escrow kept {left}, expected ≈{keep} (ATA rents paid from it)");
+    // a second swap is refused (stage moved on)
+    let ix = mk(pool);
+    assert!(send(&mut t.svm, &[cb(1_400_000), ix], &[&crank]).unwrap_err().contains("6013"));
 }
