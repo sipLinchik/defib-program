@@ -554,3 +554,168 @@ fn features_operator_only_and_burn_held_gated() {
     let ix = held_ix(&t);
     assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6011)"));
 }
+
+// ---------------- heart_tick modes 5/6: curve quoted in the buyback token (feature QUOTE_ASSETS) ----------------
+struct Q { f: serde_json::Value, mint: Address, heart: Address, hata: Address, qata: Address, curve: Address }
+fn qseg(q: &Q, name: &str, signers: &[Address]) -> Vec<AccountMeta> {
+    q.f["ixs"][name]["keys"].as_array().unwrap().iter().map(|k| {
+        let p = a(k["pubkey"].as_str().unwrap());
+        AccountMeta { pubkey: p, is_signer: k["signer"].as_bool().unwrap() && signers.contains(&p), is_writable: k["writable"].as_bool().unwrap() }
+    }).collect()
+}
+fn qix(q: &Q, name: &str, signers: &[Address]) -> Instruction {
+    Instruction::new_with_bytes(a(q.f["ixs"][name]["program"].as_str().unwrap()), &hex::decode(q.f["ixs"][name]["data"].as_str().unwrap()).unwrap(), qseg(q, name, signers))
+}
+fn set_tokens(t: &mut T, ata: &Address, amount: u64) {
+    let mut acc = t.svm.get_account(ata).unwrap();
+    acc.data[64..72].copy_from_slice(&amount.to_le_bytes());
+    t.svm.set_account(*ata, acc).unwrap();
+}
+fn ata_create(payer: &Address, owner: &Address, mint: &Address) -> Instruction {
+    Instruction::new_with_bytes(ATA, &[1], vec![AccountMeta::new(*payer, true), AccountMeta::new(ata_of(owner, mint), false),
+        AccountMeta::new_readonly(*owner, false), AccountMeta::new_readonly(*mint, false), AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)])
+}
+fn tokens_of(t: &T, ata: &Address) -> u64 { t.svm.get_account(ata).map(|x| u64::from_le_bytes(x.data[64..72].try_into().unwrap())).unwrap_or(0) }
+
+/// launched "DEFIB" (defib-test-mint-0) + set_defib_mint + a pump coin QC quoted in it, fee shares locked to our heart/burn, heart initialized.
+fn quote_setup() -> (T, Q) {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
+    let op = t.op.insecure_clone();
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], t.mint.pubkey().as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/quote.json")).unwrap()).unwrap();
+    for (k, v) in f["accounts"].as_object().unwrap() {
+        if t.svm.get_account(&a(k)).is_some() { continue; } // keep launch.json's snapshot of shared pump state
+        let data = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        t.svm.set_account(a(k), Account { lamports: v["lamports"].as_u64().unwrap(), data, owner: a(v["owner"].as_str().unwrap()), executable: false, rent_epoch: 0 }).unwrap();
+    }
+    assert_eq!(a(f["quote"].as_str().unwrap()), t.mint.pubkey());
+    let q = Q { mint: a(f["mint"].as_str().unwrap()), heart: a(f["heart"].as_str().unwrap()), hata: a(f["heartAta"].as_str().unwrap()),
+        qata: a(f["heartQuoteAta"].as_str().unwrap()), curve: a(f["curve"].as_str().unwrap()), f };
+    assert_eq!(q.heart, pda(&[b"heart", q.mint.as_ref()], &t.pid));
+    let (qk, ck) = (kp(q.f["mintSecret"].as_str().unwrap()), kp(q.f["creatorSecret"].as_str().unwrap()));
+    t.svm.airdrop(&ck.pubkey(), 5 * SOL).unwrap();
+    let s = [qk.pubkey(), ck.pubkey()];
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), qix(&q, "create", &s)], &[&ck, &qk]).expect("create_v2 quoted in DEFIB");
+    // the curve really is quoted in the buyback token
+    assert_eq!(&t.svm.get_account(&q.curve).unwrap().data[83..115], t.mint.pubkey().as_ref());
+    // pump distributes the quote-token fees to each current shareholder's quote ATA during the update → it must exist
+    // …and so must the creator vault's quote ATA (owner = pump creator-vault PDA of the sharing config)
+    let cata = ata_create(&ck.pubkey(), &ck.pubkey(), &t.mint.pubkey());
+    let cv = a(q.f["ixs"]["updateShares"]["keys"][7]["pubkey"].as_str().unwrap());
+    let vata = ata_create(&ck.pubkey(), &cv, &t.mint.pubkey());
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), cata, vata, qix(&q, "createSharing", &s), qix(&q, "updateShares", &s)], &[&ck]).expect("lock shares");
+    let crank = t.crank.insecure_clone();
+    let ix = Instruction::new_with_bytes(t.pid, &[10], vec![
+        AccountMeta::new(crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new_readonly(q.mint, false), AccountMeta::new_readonly(a(q.f["sharing"].as_str().unwrap()), false),
+        AccountMeta::new(q.heart, false), AccountMeta::new(pda(&[b"heart_state", q.mint.as_ref()], &t.pid), false),
+        AccountMeta::new_readonly(SYSTEM, false)]);
+    send(&mut t.svm, &[ix], &[&crank]).expect("init_heart for a quote-pair coin");
+    // heart capital in the buyback token (as its 80% fee share would deliver) + SOL for the accounts pump creates
+    send(&mut t.svm, &[qix(&q, "heartQuoteAta", &s)], &[&ck]).unwrap();
+    set_tokens(&mut t, &q.qata, 1_000_000_000_000);
+    t.svm.airdrop(&q.heart, SOL / 20).unwrap();
+    (t, q)
+}
+fn qtick_ix(t: &T, q: &Q, mode: u8, tweak: impl Fn(&mut Vec<AccountMeta>)) -> Instruction {
+    let mut m = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(pda(&[b"heart_state", q.mint.as_ref()], &t.pid), false), AccountMeta::new(q.heart, false),
+        AccountMeta::new(q.mint, false), AccountMeta::new(q.hata, false), AccountMeta::new(q.curve, false),
+        AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)];
+    let n = if mode == 5 {
+        m.extend(qseg(q, "heartAta", &[])); let b = qseg(q, "heartBuy", &[]); let n = b.len(); m.extend(b); m.push(AccountMeta::new_readonly(ATA, false)); n
+    } else { let s = qseg(q, "heartSell", &[]); let n = s.len(); m.extend(s); n };
+    tweak(&mut m);
+    Instruction::new_with_bytes(t.pid, &[8, mode, n as u8], m)
+}
+fn qtick(t: &mut T, ix: Instruction) -> Result<String, String> {
+    let crank = t.crank.insecure_clone();
+    let tx = Transaction::new(&[&crank], Message::new(&[solana_compute_budget(1_400_000), ix], Some(&crank.pubkey())), t.svm.latest_blockhash());
+    let r = t.svm.send_transaction(tx).map(|m| m.logs.iter().find(|l| l.contains("heart:")).cloned().unwrap_or_default())
+        .map_err(|f| format!("{:?}\n{}", f.err, f.meta.logs.join("\n")));
+    t.svm.expire_blockhash();
+    r
+}
+
+#[test]
+fn heart_quote_modes_trade_in_buyback_token_only_when_enabled() {
+    let (mut t, q) = quote_setup();
+    let op = t.op.insecure_clone();
+    // flag off → refused, nothing moves
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6013)"), "feature off");
+    let ix = features_ix(&t, &op.pubkey(), 1);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    // first tick only observes (sets the reference price)
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    assert_eq!(qtick(&mut t, ix).unwrap(), "");
+    // silence → QUIET buy paid in the buyback token
+    warp(&mut t, 10, 100);
+    let q0 = tokens_of(&t, &q.qata);
+    let sol0 = t.svm.get_account(&q.heart).unwrap().lamports;
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    let log = qtick(&mut t, ix).unwrap();
+    assert!(log.contains("heart:QUIET:"), "{log}");
+    let spent = q0 - tokens_of(&t, &q.qata);
+    assert_eq!(spent, 15_000_000_000, "1.5% of the quote balance");
+    let bought = tokens_of(&t, &q.hata);
+    assert!(bought > 0);
+    let sol1 = t.svm.get_account(&q.heart).unwrap().lamports;
+    assert!(sol0 - sol1 < SOL / 100, "SOL only for account rent, not for the trade: {}", sol0 - sol1);
+    // quote balance now below the token side → QUIET sell back into the buyback token
+    set_tokens(&mut t, &q.qata, 10_000_000_000);
+    warp(&mut t, 10, 100);
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6014)"), "decision needs the sell segment");
+    let ix = qtick_ix(&t, &q, 6, |_| {});
+    let log = qtick(&mut t, ix).unwrap();
+    assert!(log.contains("heart:QUIET:"), "{log}");
+    assert!(tokens_of(&t, &q.hata) < bought);
+    assert!(tokens_of(&t, &q.qata) > 10_000_000_000);
+}
+
+#[test]
+fn heart_quote_modes_reject_foreign_accounts() {
+    let (mut t, q) = quote_setup();
+    let op = t.op.insecure_clone();
+    let ix = features_ix(&t, &op.pubkey(), 1);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    qtick(&mut t, ix).unwrap();
+    warp(&mut t, 10, 100);
+    let att = Address::new_unique();
+    let fake_prog = Address::new_unique();
+    let base = N_FIXED_T + 6; // start of the pump buy segment in mode 5
+    let cases: Vec<(&str, Box<dyn Fn(&mut Vec<AccountMeta>)>, &str)> = vec![
+        ("attacker's quote ATA as capital", Box::new(move |m: &mut Vec<AccountMeta>| m[base + 15].pubkey = att), "Custom(6005)"),
+        ("attacker as user", Box::new(move |m: &mut Vec<AccountMeta>| m[base + 13].pubkey = att), "Custom(6005)"),
+        ("other quote mint", Box::new(move |m: &mut Vec<AccountMeta>| m[base + 2].pubkey = att), "Custom(6005)"),
+        ("fake pump program", Box::new(move |m: &mut Vec<AccountMeta>| m[base + 26].pubkey = fake_prog), "Custom(6005)"),
+        ("foreign curve", Box::new(move |m: &mut Vec<AccountMeta>| m[6].pubkey = att), "Custom(6005)"),
+    ];
+    for (what, tw, code) in cases {
+        let ix = qtick_ix(&t, &q, 5, |m| tw(m));
+        let e = qtick(&mut t, ix).unwrap_err();
+        assert!(e.contains(code), "{what}: {e}");
+    }
+    // a SOL-quoted coin (the launched one) can't be driven through the quote modes
+    let ix = qtick_ix(&t, &q, 5, |m| {
+        let mint = t.mint.pubkey(); let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
+        m[2].pubkey = pda(&[b"heart_state", mint.as_ref()], &t.pid); m[3].pubkey = heart; m[4].pubkey = mint;
+        m[5].pubkey = ata_of(&heart, &mint); m[6].pubkey = a(t.f["ixs"]["createV2"]["keys"][2]["pubkey"].as_str().unwrap());
+    });
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6007)"), "SOL curve in quote mode");
+    // paused → refused
+    let mut d = vec![3u8, 1];
+    let ix = Instruction::new_with_bytes(t.pid, &d, vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    d.clear();
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6004)"));
+    // nothing left the heart's quote balance in any refused attempt
+    assert_eq!(tokens_of(&t, &q.qata), 1_000_000_000_000);
+}
+const N_FIXED_T: usize = 9;
