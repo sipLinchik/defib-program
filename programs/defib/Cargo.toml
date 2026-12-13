@@ -24,6 +24,9 @@ solana-instruction = "~3.5.0"
 solana-message = "4.2.4"
 solana-account = "4.3.0"
 solana-clock = "~3.2.0"
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

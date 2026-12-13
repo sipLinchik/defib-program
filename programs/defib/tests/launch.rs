@@ -1,0 +1,179 @@
+//! discharge_launch against the REAL mainnet pump / pump_fees / Token-2022 / ATA / mayhem programs
+//! (.so dumped from mainnet into ../../program-fixtures) with live accounts from tests/fixtures/launch.json.
+use base64::Engine;
+use litesvm::LiteSVM;
+use solana_account::Account;
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_message::Message;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+use std::str::FromStr;
+
+const SOL: u64 = 1_000_000_000;
+const SO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/deploy/defib.so");
+const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../program-fixtures");
+const LOADER: Address = Address::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
+const SYSTEM: Address = Address::from_str_const("11111111111111111111111111111111");
+
+fn a(s: &str) -> Address { Address::from_str(s).unwrap() }
+fn pda(seeds: &[&[u8]], pid: &Address) -> Address { Address::find_program_address(seeds, pid).0 }
+fn kp(hex_secret: &str) -> Keypair { Keypair::try_from(&hex::decode(hex_secret).unwrap()[..]).unwrap() }
+
+#[allow(dead_code)]
+struct T { svm: LiteSVM, f: serde_json::Value, pid: Address, auth: Keypair, op: Keypair, sel: Keypair, crank: Keypair, mint: Keypair }
+
+fn params() -> Vec<u8> {
+    let mut v = vec![];
+    v.extend((SOL / 10).to_le_bytes()); v.extend((50 * SOL).to_le_bytes()); v.extend(600u32.to_le_bytes());
+    v.extend(15_000u16.to_le_bytes()); v.extend(8_000u16.to_le_bytes()); v.extend(1_200u32.to_le_bytes());
+    v.extend((SOL / 20).to_le_bytes()); v.extend(5_000u16.to_le_bytes()); v.extend(300u16.to_le_bytes());
+    v.extend(800u16.to_le_bytes()); v.extend(1_500u16.to_le_bytes()); v.extend(1_000u16.to_le_bytes());
+    v.extend(2_000u16.to_le_bytes()); v.extend(75u32.to_le_bytes()); v.extend(150u16.to_le_bytes());
+    v.extend(2u16.to_le_bytes()); v.extend(500u16.to_le_bytes()); v.extend(10_000u32.to_le_bytes());
+    v.extend(100u16.to_le_bytes());
+    v
+}
+
+fn send(svm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair]) -> Result<u64, String> {
+    let tx = Transaction::new(signers, Message::new(ixs, Some(&signers[0].pubkey())), svm.latest_blockhash());
+    let r = svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|f| format!("{:?}\n{}", f.err, f.meta.logs.join("\n")));
+    svm.expire_blockhash();
+    r
+}
+
+fn setup() -> T {
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/launch.json")).unwrap()).unwrap();
+    let mut svm = LiteSVM::new();
+    for (id, file) in [("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", "pump.so"), ("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ", "pump_fees.so"),
+        ("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA", "pump_amm.so"), ("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", "token_2022.so"),
+        ("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", "ata.so"), ("MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e", "mayhem.so"),
+        ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "spl_token.so")] {
+        svm.add_program(a(id), &std::fs::read(format!("{FIX}/{file}")).unwrap()).unwrap();
+    }
+    for (k, v) in f["accounts"].as_object().unwrap() {
+        let data = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        svm.set_account(a(k), Account { lamports: v["lamports"].as_u64().unwrap(), data, owner: a(v["owner"].as_str().unwrap()), executable: false, rent_epoch: 0 }).unwrap();
+    }
+    let pid = a(f["programId"].as_str().unwrap());
+    svm.add_program(pid, &std::fs::read(SO).expect("build defib.so first")).unwrap();
+    let auth = Keypair::new();
+    let pd = Address::find_program_address(&[pid.as_ref()], &LOADER).0;
+    let mut acc = svm.get_account(&pd).unwrap();
+    acc.data[12] = 1; acc.data[13..45].copy_from_slice(auth.pubkey().as_ref());
+    svm.set_account(pd, acc).unwrap();
+    let (op, sel, crank) = (Keypair::new(), Keypair::new(), Keypair::new());
+    for k in [&auth, &op, &sel, &crank] { svm.airdrop(&k.pubkey(), 10 * SOL).unwrap(); }
+    let mint = kp(f["mintSecret"].as_str().unwrap());
+    // initialize
+    let mut d = vec![0u8]; d.extend(op.pubkey().as_ref()); d.extend(sel.pubkey().as_ref()); d.extend(params());
+    let ix = Instruction::new_with_bytes(pid, &d, vec![
+        AccountMeta::new(auth.pubkey(), true), AccountMeta::new(pda(&[b"config"], &pid), false),
+        AccountMeta::new(pda(&[b"charge"], &pid), false), AccountMeta::new(pda(&[b"burn"], &pid), false),
+        AccountMeta::new_readonly(pd, false), AccountMeta::new_readonly(SYSTEM, false)]);
+    send(&mut svm, &[ix], &[&auth]).unwrap();
+    T { svm, f, pid, auth, op, sel, crank, mint }
+}
+
+fn begin(t: &mut T, charge_sol: u64) {
+    let charge = pda(&[b"charge"], &t.pid);
+    let rent0 = t.svm.minimum_balance_for_rent_exemption(0);
+    t.svm.set_account(charge, Account { lamports: rent0 + charge_sol, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    let mut d = vec![5u8];
+    d.extend(Address::new_unique().as_ref()); d.extend([7u8; 32]); d.extend([9u8; 32]);
+    for s in [&b"GATO Reborn"[..], &b"GATOREBORN"[..], &b"https://usedefib.com/meta/0.json"[..]] { d.push(s.len() as u8); d.extend(s); }
+    let n0 = 0u64.to_le_bytes();
+    let ix = Instruction::new_with_bytes(t.pid, &d, vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(t.sel.pubkey(), true),
+        AccountMeta::new(pda(&[b"config"], &t.pid), false), AccountMeta::new(charge, false),
+        AccountMeta::new(pda(&[b"rebirth", &n0], &t.pid), false), AccountMeta::new(pda(&[b"escrow", &n0], &t.pid), false),
+        AccountMeta::new_readonly(SYSTEM, false)]);
+    let (crank, sel) = (t.crank.insecure_clone(), t.sel.insecure_clone());
+    send(&mut t.svm, &[ix], &[&crank, &sel]).unwrap();
+}
+
+fn seg(t: &T, name: &str) -> Vec<AccountMeta> {
+    t.f["ixs"][name]["keys"].as_array().unwrap().iter().map(|k| {
+        let p = a(k["pubkey"].as_str().unwrap());
+        // the only real signers are the crank (payer) and the mint; escrow signs via PDA inside CPI
+        let signer = k["signer"].as_bool().unwrap() && p == t.mint.pubkey();
+        if k["writable"].as_bool().unwrap() { AccountMeta { pubkey: p, is_signer: signer, is_writable: true } } else { AccountMeta { pubkey: p, is_signer: signer, is_writable: false } }
+    }).collect()
+}
+
+fn launch_ix(t: &T, tweak: impl Fn(&mut Vec<AccountMeta>)) -> Instruction {
+    let n0 = 0u64.to_le_bytes();
+    let mint = t.mint.pubkey();
+    let mut metas = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(pda(&[b"rebirth", &n0], &t.pid), false), AccountMeta::new(pda(&[b"escrow", &n0], &t.pid), false),
+        AccountMeta::new(mint, true), AccountMeta::new(pda(&[b"heart", mint.as_ref()], &t.pid), false),
+        AccountMeta::new(pda(&[b"heart_state", mint.as_ref()], &t.pid), false), AccountMeta::new_readonly(pda(&[b"burn"], &t.pid), false),
+        AccountMeta::new_readonly(SYSTEM, false)];
+    for s in ["createV2", "createSharing", "updateShares", "ata", "buy"] { metas.extend(seg(t, s)); }
+    tweak(&mut metas);
+    let mut d = vec![6u8]; d.extend(1u64.to_le_bytes());
+    Instruction::new_with_bytes(t.pid, &d, metas)
+}
+
+#[test]
+fn launch_creates_locks_buys_and_funds_heart() {
+    let mut t = setup();
+    begin(&mut t, SOL / 2);
+    let n0 = 0u64.to_le_bytes();
+    let escrow = pda(&[b"escrow", &n0], &t.pid);
+    let heart = pda(&[b"heart", t.mint.pubkey().as_ref()], &t.pid);
+    let escrow_before = t.svm.get_balance(&escrow).unwrap();
+    let ix = launch_ix(&t, |_| {});
+    let (crank, mint) = (t.crank.insecure_clone(), t.mint.insecure_clone());
+    let cu = send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap();
+    println!("discharge_launch CU = {cu}");
+
+    // rebirth advanced
+    let rb = t.svm.get_account(&pda(&[b"rebirth", &n0], &t.pid)).unwrap();
+    assert_eq!(rb.data[4], 2, "stage Launched");
+    // sharing config locked to heart/burn 80/20 (verified in-program too)
+    let sc = t.svm.get_account(&a(t.f["sharing"].as_str().unwrap())).unwrap();
+    assert_eq!(sc.data[75], 1, "admin revoked");
+    assert_eq!(&sc.data[80..112], heart.as_ref());
+    // escrow holds the bought tokens for the airdrop
+    let ata = t.svm.get_account(&a(t.f["escrowAta"].as_str().unwrap())).unwrap();
+    let tokens = u64::from_le_bytes(ata.data[64..72].try_into().unwrap());
+    assert!(tokens > 0, "bought tokens");
+    let heart_bal = t.svm.get_balance(&heart).unwrap();
+    let escrow_after = t.svm.get_balance(&escrow).unwrap();
+    println!("escrow {escrow_before} → {escrow_after} (reserve); heart vault {heart_bal}; tokens {tokens}");
+    assert!(heart_bal > SOL / 10, "heart capital funded: {heart_bal}");
+    assert!(escrow_after < SOL / 20, "escrow keeps only the airdrop reserve");
+
+    // replay is impossible
+    let ix = launch_ix(&t, |_| {});
+    assert!(send(&mut t.svm, &[ix], &[&crank, &mint]).unwrap_err().contains("Custom(6013)"));
+}
+
+#[test]
+fn launch_rejects_foreign_programs_and_accounts() {
+    let mut t = setup();
+    begin(&mut t, SOL / 2);
+    let (crank, mint) = (t.crank.insecure_clone(), t.mint.insecure_clone());
+    let escrow = pda(&[b"escrow", &0u64.to_le_bytes()], &t.pid);
+    let before = t.svm.get_balance(&escrow).unwrap();
+    // fake "pump" program at the create_v2 target slot
+    let fake = Keypair::new().pubkey();
+    let ix = launch_ix(&t, |m| m[9 + 15].pubkey = fake);
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap_err().contains("Custom(6012)"));
+    // attacker's wallet as buy "user" (tokens would go elsewhere)
+    let att = Keypair::new().pubkey();
+    let ix = launch_ix(&t, |m| m[9 + 16 + 13 + 19 + 6 + 6].pubkey = att);
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).is_err());
+    // fake heart vault
+    let ix = launch_ix(&t, |m| m[5].pubkey = att);
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap_err().contains("Custom(6005)"));
+    assert_eq!(t.svm.get_balance(&escrow).unwrap(), before, "failed launches never move escrow funds");
+}
+
+fn solana_compute_budget(units: u32) -> Instruction {
+    let mut d = vec![2u8]; d.extend(units.to_le_bytes());
+    Instruction::new_with_bytes(Address::from_str_const("ComputeBudget111111111111111111111111111111"), &d, vec![])
+}
