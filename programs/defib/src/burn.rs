@@ -20,6 +20,7 @@ const N_BUY: usize = 18;
 /// data: mode u8, [n u8 for mode 3]
 pub fn burn_defib(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mode = *data.first().ok_or(ProgramError::InvalidInstructionData)?;
+    if mode == 4 { return burn_held(program_id, accounts); }
     let n_amm = data.get(1).copied().unwrap_or(0) as usize;
     let need = match mode {
         1 => N_FIXED + N_ATA + N_BUY + 1,
@@ -96,5 +97,32 @@ pub fn burn_defib(program_id: &Address, accounts: &mut [AccountView], data: &[u8
         invoke_signed(&ix, &[&*ata, &*mint, &*vault], &[Signer::from(&seeds)])?;
     }
     log(&format!("burn:{amt}:{bought}"));
+    Ok(())
+}
+
+/// Mode 4 (feature QUOTE_ASSETS): the burn vault already holds $DEFIB (fee share of coins quoted in $DEFIB arrives
+/// as tokens) — burn all of it directly, no swap. accounts: [payer (s,w), config, burn_vault, defib_mint (w), burn_ata (w), token program]
+fn burn_held(program_id: &Address, accounts: &mut [AccountView]) -> ProgramResult {
+    let [_payer, config, vault, mint, ata, token, ..] = accounts else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let cfg = load_config(program_id, config)?;
+    if cfg.paused { return Err(DefibError::Paused.into()); }
+    if cfg.features & FEATURE_QUOTE_ASSETS == 0 { return Err(DefibError::WrongStage.into()); }
+    if !cfg.defib_mint_set || mint.address() != &cfg.defib_mint { return Err(DefibError::BadAccountData.into()); }
+    expect_pda(vault, &[SEED_BURN], cfg.burn_bump, program_id)?;
+    if !crate::amm::is_token_program(token.address()) || !mint.owned_by(token.address()) { return Err(DefibError::BadProgram.into()); }
+    let (want_ata, _) = Address::find_program_address(&[vault.address().as_ref(), token.address().as_ref(), mint.address().as_ref()], &ATA_PROGRAM);
+    if ata.address() != &want_ata { return Err(DefibError::BadPda.into()); }
+    let all = token_balance(ata);
+    if all == 0 { return Err(DefibError::BelowThreshold.into()); }
+    let bb = [cfg.burn_bump];
+    let seeds = [Seed::from(SEED_BURN), Seed::from(&bb)];
+    let mut d = [0u8; 10];
+    d[0] = 15; // BurnChecked
+    d[1..9].copy_from_slice(&all.to_le_bytes());
+    d[9] = 6;
+    let metas = [InstructionAccount::writable(ata.address()), InstructionAccount::writable(mint.address()), InstructionAccount::readonly_signer(vault.address())];
+    let ix = InstructionView { program_id: token.address(), data: &d, accounts: &metas };
+    invoke_signed(&ix, &[&*ata, &*mint, &*vault], &[Signer::from(&seeds)])?;
+    log(&format!("burn:0:{all}"));
     Ok(())
 }

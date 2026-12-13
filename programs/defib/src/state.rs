@@ -109,9 +109,16 @@ pub struct Config {
     pub last_sync_ts: i64,
     pub last_discharge_ts: i64,
     pub discharges: u64,
+    /// Generic feature bits (taken from the former reserve; 0 on accounts created before). See `FEATURE_*`.
+    pub features: u64,
 }
 
-pub const CONFIG_LEN: usize = 2 + 5 + 32 * 3 + PARAMS_LEN + 8 * 6 + 64 /* reserve */;
+pub const CONFIG_LEN: usize = 2 + 5 + 32 * 3 + PARAMS_LEN + 8 * 6 + 64 /* features u64 + reserve */;
+
+/// Feature bit: support for pump coins quoted in a token (not SOL). Off by default.
+pub const FEATURE_QUOTE_ASSETS: u64 = 1;
+/// All bits the program knows; `set_features` rejects anything else.
+pub const FEATURES_KNOWN: u64 = FEATURE_QUOTE_ASSETS;
 
 impl Config {
     pub fn load(data: &[u8]) -> Result<Self, ProgramError> {
@@ -123,7 +130,7 @@ impl Config {
             bump: r.u8()?, charge_bump: r.u8()?, burn_bump: r.u8()?, paused: r.u8()? != 0, defib_mint_set: r.u8()? != 0,
             operator: r.addr()?, selector: r.addr()?, defib_mint: r.addr()?, params: Params::read(&mut r)?,
             threshold: r.u64()?, ema_flow_lpm: r.u64()?, accounted: r.u64()?, last_sync_ts: r.i64()?,
-            last_discharge_ts: r.i64()?, discharges: r.u64()?,
+            last_discharge_ts: r.i64()?, discharges: r.u64()?, features: r.u64()?,
         })
     }
 
@@ -136,7 +143,7 @@ impl Config {
         w.u8(self.defib_mint_set as u8)?; w.addr(&self.operator)?; w.addr(&self.selector)?; w.addr(&self.defib_mint)?;
         self.params.write(&mut w)?;
         w.u64(self.threshold)?; w.u64(self.ema_flow_lpm)?; w.u64(self.accounted)?; w.i64(self.last_sync_ts)?;
-        w.i64(self.last_discharge_ts)?; w.u64(self.discharges)
+        w.i64(self.last_discharge_ts)?; w.u64(self.discharges)?; w.u64(self.features)
     }
 }
 

@@ -47,6 +47,7 @@ pub enum Ix {
     HeartTick = 8,
     BurnDefib = 9,
     InitHeart = 10,
+    SetFeatures = 11,
 }
 
 pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -63,6 +64,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         8 => heart::heart_tick(program_id, accounts, rest),
         9 => burn::burn_defib(program_id, accounts, rest),
         10 => launch::init_heart(program_id, accounts),
+        11 => set_features(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -147,7 +149,7 @@ fn initialize(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
     let cfg = Config {
         bump, charge_bump, burn_bump, paused: false, defib_mint_set: false, operator, selector,
         defib_mint: Address::default(), params, threshold: params.t_min, ema_flow_lpm: 0, accounted: 0,
-        last_sync_ts: now, last_discharge_ts: now, discharges: 0,
+        last_sync_ts: now, last_discharge_ts: now, discharges: 0, features: 0,
     };
     save_config(config, &cfg)
 }
@@ -279,5 +281,19 @@ fn discharge_begin(program_id: &Address, accounts: &mut [AccountView], data: &[u
     cfg.accounted = 0;
     cfg.last_discharge_ts = now;
     cfg.last_sync_ts = now;
+    save_config(config, &cfg)
+}
+
+/// set_features(bits: u64) — operator only. Switches optional, generic capabilities (e.g. coins quoted in a token).
+/// Never moves funds and never changes fee splits; unknown bits are rejected.
+/// accounts: [operator (s), config (w)]
+fn set_features(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [operator, config, ..] = accounts else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let mut cfg = load_config(program_id, config)?;
+    require_signer(operator)?;
+    if operator.address() != &cfg.operator { return Err(DefibError::NotOperator.into()); }
+    let bits = Reader::new(data).u64()?;
+    if bits & !FEATURES_KNOWN != 0 { return Err(DefibError::ParamOutOfBounds.into()); }
+    cfg.features = bits;
     save_config(config, &cfg)
 }

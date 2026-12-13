@@ -507,3 +507,50 @@ fn init_heart_only_for_coins_locked_to_our_heart_and_burn() {
     let ix = init_heart_ix(&t, sharing);
     assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6007)"));
 }
+
+// ---------------- features + burn of held $DEFIB (mode 4) ----------------
+fn features_ix(t: &T, signer: &Address, bits: u64) -> Instruction {
+    let mut d = vec![11u8]; d.extend(bits.to_le_bytes());
+    Instruction::new_with_bytes(t.pid, &d, vec![AccountMeta::new_readonly(*signer, true), AccountMeta::new(pda(&[b"config"], &t.pid), false)])
+}
+
+#[test]
+fn features_operator_only_and_burn_held_gated() {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique()); // this coin plays $DEFIB
+    let (op, crank) = (t.op.insecure_clone(), t.crank.insecure_clone());
+    let att = Keypair::new(); t.svm.airdrop(&att.pubkey(), SOL).unwrap();
+    // set_defib_mint
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], t.mint.pubkey().as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    // burn vault holds some $DEFIB (as fee shares of quote-pair coins would deliver)
+    let burn = pda(&[b"burn"], &t.pid);
+    let bata = ata_of(&burn, &t.mint.pubkey());
+    let mut tmpl = t.svm.get_account(&a(t.f["escrowAta"].as_str().unwrap())).unwrap();
+    tmpl.data[32..64].copy_from_slice(burn.as_ref());
+    tmpl.data[64..72].copy_from_slice(&5_000_000_000u64.to_le_bytes());
+    t.svm.set_account(bata, tmpl).unwrap();
+    let held_ix = |t: &T| Instruction::new_with_bytes(t.pid, &[9, 4], vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new_readonly(burn, false), AccountMeta::new(t.mint.pubkey(), false), AccountMeta::new(bata, false),
+        AccountMeta::new_readonly(T22, false)]);
+    // flag off → refused
+    let ix = held_ix(&t);
+    assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6013)"), "feature off");
+    // attacker / selector cannot set features; unknown bits rejected
+    let ix = features_ix(&t, &att.pubkey(), 1);
+    assert!(send(&mut t.svm, &[ix], &[&att]).unwrap_err().contains("Custom(6000)"));
+    let ix = features_ix(&t, &op.pubkey(), 1 << 5);
+    assert!(send(&mut t.svm, &[ix], &[&op]).unwrap_err().contains("Custom(6002)"));
+    let ix = features_ix(&t, &op.pubkey(), 1);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    // flag on → burns everything held, supply drops by exactly that
+    let s0 = supply(&t);
+    let ix = held_ix(&t);
+    send(&mut t.svm, &[ix], &[&crank]).unwrap();
+    assert_eq!(s0 - supply(&t), 5_000_000_000);
+    assert_eq!(u64::from_le_bytes(t.svm.get_account(&bata).unwrap().data[64..72].try_into().unwrap()), 0);
+    // nothing left → refused (no empty txs)
+    let ix = held_ix(&t);
+    assert!(send(&mut t.svm, &[ix], &[&crank]).unwrap_err().contains("Custom(6011)"));
+}
