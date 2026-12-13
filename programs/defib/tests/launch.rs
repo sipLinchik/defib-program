@@ -719,3 +719,234 @@ fn heart_quote_modes_reject_foreign_accounts() {
     assert_eq!(tokens_of(&t, &q.qata), 1_000_000_000_000);
 }
 const N_FIXED_T: usize = 9;
+
+// ---------------- rebirth quoted in the buyback token (feature QUOTE_LAUNCH) ----------------
+struct PairT { f: serde_json::Value, mint: Keypair, escrow: Address, rebirth: Address, heart: Address, eqata: Address, hqata: Address,
+    original: Address, list: Vec<(Address, u16)> }
+fn pseg(p: &PairT, name: &str) -> Vec<AccountMeta> {
+    let m = p.mint.pubkey();
+    p.f["ixs"][name]["keys"].as_array().unwrap().iter().map(|k| {
+        let pk = a(k["pubkey"].as_str().unwrap());
+        AccountMeta { pubkey: pk, is_signer: k["signer"].as_bool().unwrap() && pk == m, is_writable: k["writable"].as_bool().unwrap() }
+    }).collect()
+}
+fn ata_seg(payer: &Address, owner: &Address, mint: &Address) -> Vec<AccountMeta> {
+    vec![AccountMeta::new(*payer, false), AccountMeta::new(ata_of(owner, mint), false), AccountMeta::new_readonly(*owner, false),
+        AccountMeta::new_readonly(*mint, false), AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)]
+}
+/// Rebirth #0 (= the buyback token) launched, defib mint set, features on, Rebirth #1 begun with `charge` SOL.
+fn pair_setup(features: u64, charge: u64) -> (T, PairT) {
+    let mut t = setup();
+    launched(&mut t, &[(Address::new_unique(), 10_000)], Address::new_unique());
+    let op = t.op.insecure_clone();
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], t.mint.pubkey().as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let ix = features_ix(&t, &op.pubkey(), features);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pair.json")).unwrap()).unwrap();
+    for (k, v) in f["accounts"].as_object().unwrap() {
+        if t.svm.get_account(&a(k)).is_some() { continue; }
+        let data = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        t.svm.set_account(a(k), Account { lamports: v["lamports"].as_u64().unwrap(), data, owner: a(v["owner"].as_str().unwrap()), executable: false, rent_epoch: 0 }).unwrap();
+    }
+    // Rebirth #1
+    let n1 = 1u64.to_le_bytes();
+    let charge_pda = pda(&[b"charge"], &t.pid);
+    let rent0 = t.svm.minimum_balance_for_rent_exemption(0);
+    t.svm.set_account(charge_pda, Account { lamports: rent0 + charge, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 }).unwrap();
+    let (original, list) = (Address::new_unique(), vec![(Address::new_unique(), 6_000u16), (Address::new_unique(), 4_000u16)]);
+    let root: [u8; 32] = Sha256::digest(list_bytes(&list)).into();
+    let mut d = vec![5u8];
+    d.extend(original.as_ref()); d.extend([7u8; 32]); d.extend(root);
+    for s in [&b"GATO Reborn"[..], &b"GATOREBORN"[..], &b"https://usedefib.com/meta/0.json"[..]] { d.push(s.len() as u8); d.extend(s); }
+    let (rebirth, escrow) = (pda(&[b"rebirth", &n1], &t.pid), pda(&[b"escrow", &n1], &t.pid));
+    let ix = Instruction::new_with_bytes(t.pid, &d, vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(t.sel.pubkey(), true),
+        AccountMeta::new(pda(&[b"config"], &t.pid), false), AccountMeta::new(charge_pda, false),
+        AccountMeta::new(rebirth, false), AccountMeta::new(escrow, false), AccountMeta::new_readonly(SYSTEM, false)]);
+    let (crank, sel) = (t.crank.insecure_clone(), t.sel.insecure_clone());
+    send(&mut t.svm, &[ix], &[&crank, &sel]).unwrap();
+    let mint = kp(f["mintSecret"].as_str().unwrap());
+    assert_eq!(a(f["escrow"].as_str().unwrap()), escrow);
+    let heart = pda(&[b"heart", mint.pubkey().as_ref()], &t.pid);
+    let p = PairT { escrow, rebirth, heart, eqata: ata_of(&escrow, &t.mint.pubkey()), hqata: ata_of(&heart, &t.mint.pubkey()), mint, f, original, list };
+    (t, p)
+}
+fn quote_buy_ix(t: &T, p: &PairT) -> Instruction {
+    let q = t.mint.pubkey();
+    let mut m = vec![AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(p.rebirth, false), AccountMeta::new(p.escrow, false), AccountMeta::new(q, false), AccountMeta::new(p.eqata, false),
+        AccountMeta::new(a(t.f["ixs"]["createV2"]["keys"][2]["pubkey"].as_str().unwrap()), false),
+        AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)];
+    m.extend(pseg(p, "escrowQuoteAta")); m.extend(pseg(p, "escrowQuoteBuy")); m.push(AccountMeta::new_readonly(ATA, false));
+    Instruction::new_with_bytes(t.pid, &[12, 1], m)
+}
+fn launch_quoted_ix(t: &T, p: &PairT, tweak: impl Fn(&mut Vec<AccountMeta>)) -> Instruction {
+    let (q, mint) = (t.mint.pubkey(), p.mint.pubkey());
+    let burn = pda(&[b"burn"], &t.pid);
+    let mut m = vec![AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(p.rebirth, false), AccountMeta::new(p.escrow, false), AccountMeta::new(mint, true),
+        AccountMeta::new(p.heart, false), AccountMeta::new(pda(&[b"heart_state", mint.as_ref()], &t.pid), false),
+        AccountMeta::new_readonly(burn, false), AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(q, false),
+        AccountMeta::new(p.eqata, false), AccountMeta::new(p.hqata, false), AccountMeta::new_readonly(T22, false), AccountMeta::new_readonly(ATA, false)];
+    let create = pseg(p, "create"); let n_create = create.len();
+    m.extend(create);
+    m.extend(ata_seg(&p.escrow, &p.escrow, &mint));
+    for s in ["createSharing", "updateShares", "buy"] { m.extend(pseg(p, s)); }
+    tweak(&mut m);
+    let mut d = vec![13u8]; d.extend(1u64.to_le_bytes()); d.push(n_create as u8);
+    Instruction::new_with_bytes(t.pid, &d, m)
+}
+fn send_cb(t: &mut T, ix: Instruction, extra: Option<&Keypair>) -> Result<u64, String> {
+    let crank = t.crank.insecure_clone();
+    let mut s: Vec<&Keypair> = vec![&crank]; if let Some(k) = extra { s.push(k); }
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &s)
+}
+/// what the crank does before the quoted launch: buyback-token accounts that can exist before the coin (any payer)
+fn precreate(t: &mut T, p: &PairT) {
+    let c = t.crank.insecure_clone(); let q = t.mint.pubkey();
+    let k = |i: usize| a(p.f["ixs"]["buy"]["keys"][i]["pubkey"].as_str().unwrap());
+    let owners = [a(p.f["creatorVault"].as_str().unwrap()), p.heart, pda(&[b"burn"], &t.pid), k(6), k(8), k(20)];
+    let ixs: Vec<Instruction> = owners.iter().map(|o| { let mut v = ata_seg(&c.pubkey(), o, &q); v[0].is_signer = true; Instruction::new_with_bytes(ATA, &[1], v) }).collect();
+    send(&mut t.svm, &ixs, &[&c]).unwrap();
+}
+fn stage_of(t: &T, rebirth: &Address) -> u8 { t.svm.get_account(rebirth).unwrap().data[4] }
+
+#[test]
+fn pair_launch_buys_quote_then_launches_locked_and_funds_heart_in_quote() {
+    let (mut t, p) = pair_setup(FEATURE_BITS_ALL, SOL / 2);
+    let esc0 = t.svm.get_account(&p.escrow).unwrap().lamports;
+    // launch before the quote buy → wrong stage
+    let ix = launch_quoted_ix(&t, &p, |_| {});
+    let mk = p.mint.insecure_clone();
+    assert!(send_cb(&mut t, ix, Some(&mk)).unwrap_err().contains("Custom(6013)"));
+    // step 1: escrow SOL → buyback token
+    let ix = quote_buy_ix(&t, &p);
+    send_cb(&mut t, ix, None).expect("quote buy");
+    assert_eq!(stage_of(&t, &p.rebirth), 6);
+    let held = tokens_of(&t, &p.eqata);
+    assert!(held > 0);
+    let esc1 = t.svm.get_account(&p.escrow).unwrap().lamports;
+    assert!(esc0 - esc1 > SOL / 2 - SOL / 10, "most of the charge was swapped: {}", esc0 - esc1);
+    // a second quote buy is refused (stage moved on)
+    let ix = quote_buy_ix(&t, &p);
+    assert!(send_cb(&mut t, ix, None).unwrap_err().contains("Custom(6013)"));
+    // step 2: atomic quoted launch (helper token accounts pre-created by the crank)
+    precreate(&mut t, &p);
+    let ix = launch_quoted_ix(&t, &p, |_| {});
+    let c = t.crank.insecure_clone();
+    let tx = Transaction::new(&[&c, &mk], Message::new(&[solana_compute_budget(1_400_000), ix], Some(&c.pubkey())), t.svm.latest_blockhash());
+    let meta = t.svm.send_transaction(tx).map_err(|f| format!("{:?}\n{}", f.err, f.meta.logs.join("\n"))).expect("quoted launch");
+    t.svm.expire_blockhash();
+    let trace = 2 + meta.inner_instructions.iter().map(|v| v.len()).sum::<usize>();
+    println!("launch_quoted CU {} trace {trace}/64", meta.compute_units_consumed);
+    assert!(trace <= 60, "keep headroom under the 64-invocation limit: {trace}");
+    assert_eq!(stage_of(&t, &p.rebirth), 2);
+    let mint = p.mint.pubkey();
+    let curve = t.svm.get_account(&a(p.f["ixs"]["create"]["keys"][2]["pubkey"].as_str().unwrap())).unwrap();
+    assert_eq!(&curve.data[83..115], t.mint.pubkey().as_ref(), "curve quoted in the buyback token");
+    // fee shares locked 80/20 to heart/burn
+    let sc = t.svm.get_account(&a(p.f["sharing"].as_str().unwrap())).unwrap();
+    assert_eq!(sc.data[75], 1, "admin revoked");
+    assert_eq!(&sc.data[80..112], p.heart.as_ref()); assert_eq!(u16::from_le_bytes([sc.data[112], sc.data[113]]), 8_000);
+    assert_eq!(&sc.data[114..146], pda(&[b"burn"], &t.pid).as_ref()); assert_eq!(u16::from_le_bytes([sc.data[146], sc.data[147]]), 2_000);
+    // split: first buy (airdrop tokens) / heart capital in the buyback token (heart_capital_bps = 50%)
+    let airdrop_tokens = tokens_of(&t, &ata_of(&p.escrow, &mint));
+    assert!(airdrop_tokens > 0);
+    assert_eq!(tokens_of(&t, &p.eqata), 0, "escrow keeps no buyback tokens");
+    let cap = tokens_of(&t, &p.hqata);
+    assert!(cap.abs_diff(held / 2) <= 1, "heart capital {cap} vs held {held}");
+    let hs = t.svm.get_account(&pda(&[b"heart_state", mint.as_ref()], &t.pid)).unwrap();
+    assert_eq!(hs.data[0], 0xD3);
+    assert_eq!(u64::from_le_bytes(hs.data[35..43].try_into().unwrap()), cap);
+    // escrow keeps exactly the airdrop reserve; the rest of the SOL went to the heart
+    let rent = |n: usize| t.svm.minimum_balance_for_rent_exemption(n);
+    assert_eq!(t.svm.get_account(&p.escrow).unwrap().lamports, rent(0) + 10 * rent(170));
+    let hv = t.svm.get_account(&p.heart).unwrap().lamports;
+    println!("heart SOL after quoted launch {hv}, escrow spent on launch {}", esc1 - rent(0) - 10 * rent(170) - (hv - rent(0)));
+    assert!(hv > rent(0));
+    // burn vault's buyback-token account exists for its 20% share
+    assert!(t.svm.get_account(&ata_of(&pda(&[b"burn"], &t.pid), &t.mint.pubkey())).is_some());
+    // the airdrop follows exactly as for SOL launches (same instruction, Rebirth #1)
+    let holds: Vec<Address> = p.list.iter().map(|(o, _)| holding(&mut t.svm, &p.original, o, 1_000)).collect();
+    let mut metas = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(p.rebirth, false), AccountMeta::new(p.escrow, false), AccountMeta::new_readonly(mint, false),
+        AccountMeta::new(ata_of(&p.escrow, &mint), false), AccountMeta::new(p.heart, false), AccountMeta::new_readonly(T22, false),
+        AccountMeta::new_readonly(ATA, false), AccountMeta::new_readonly(SYSTEM, false)];
+    for ((o, _), h) in p.list.iter().zip(&holds) {
+        metas.push(AccountMeta::new_readonly(*o, false)); metas.push(AccountMeta::new(ata_of(o, &mint), false)); metas.push(AccountMeta::new_readonly(*h, false));
+    }
+    let mut d = vec![7u8]; d.extend(list_bytes(&p.list));
+    let ix = Instruction::new_with_bytes(t.pid, &d, metas);
+    send_cb(&mut t, ix, None).expect("airdrop after quoted launch");
+    let got: Vec<u64> = p.list.iter().map(|(o, _)| tokens_of(&t, &ata_of(o, &mint))).collect();
+    assert_eq!(got.iter().sum::<u64>(), airdrop_tokens);
+    assert_eq!(got[0], airdrop_tokens * 6 / 10);
+    assert_eq!(t.svm.get_balance(&p.escrow).unwrap_or(0), 0, "escrow emptied");
+    assert_eq!(stage_of(&t, &p.rebirth), 5);
+}
+
+#[test]
+fn pair_launch_gated_and_rejects_foreign_accounts() {
+    // flag off → both steps refused
+    let (mut t, p) = pair_setup(1, SOL / 2);
+    let ix = quote_buy_ix(&t, &p);
+    assert!(send_cb(&mut t, ix, None).unwrap_err().contains("Custom(6013)"), "QUOTE_LAUNCH off");
+    // flag on → SOL launch for the same rebirth refused (no racing into the other path)
+    let op = t.op.insecure_clone();
+    let ix = features_ix(&t, &op.pubkey(), FEATURE_BITS_ALL);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let ix = quote_buy_ix(&t, &p);
+    send_cb(&mut t, ix, None).unwrap();
+    precreate(&mut t, &p);
+    let esc = t.svm.get_account(&p.escrow).unwrap().lamports;
+    let held = tokens_of(&t, &p.eqata);
+    let mk = p.mint.insecure_clone();
+    let att = Address::new_unique();
+    let q = t.mint.pubkey();
+    let mint = p.mint.pubkey();
+    // offsets
+    let nf = 14; let n_create = p.f["ixs"]["create"]["keys"].as_array().unwrap().len();
+    let atas = nf + n_create; let shares = atas + 6 + 13; let buy = shares + 21;
+    let cases: Vec<(&str, Box<dyn Fn(&mut Vec<AccountMeta>)>, &str)> = vec![
+        ("escrow pays an attacker's account", Box::new(move |m: &mut Vec<AccountMeta>| { m[atas + 2].pubkey = att; m[atas + 1].pubkey = ata_of(&att, &mint); }), "Custom(6005)"),
+        ("attacker as buyer", Box::new(move |m: &mut Vec<AccountMeta>| m[buy + 13].pubkey = att), "Custom(6005)"),
+        ("another quote mint in create", Box::new(move |m: &mut Vec<AccountMeta>| m[nf + 16].pubkey = att), "Custom(6005)"),
+        ("fake pump program", Box::new(move |m: &mut Vec<AccountMeta>| m[nf + 15].pubkey = att), "Custom(6005)"),
+        ("attacker authority in shares", Box::new(move |m: &mut Vec<AccountMeta>| m[shares + 2].pubkey = att), "Custom(6005)"),
+        ("heart capital to attacker's token account", Box::new(move |m: &mut Vec<AccountMeta>| m[11].pubkey = ata_of(&att, &q)), "Custom(6005)"),
+        ("other buyback mint", Box::new(move |m: &mut Vec<AccountMeta>| m[9].pubkey = att), "Custom(6007)"),
+    ];
+    for (what, tw, code) in cases {
+        let ix = launch_quoted_ix(&t, &p, |m| tw(m));
+        let e = send_cb(&mut t, ix, Some(&mk)).unwrap_err();
+        assert!(e.contains(code), "{what}: {e}");
+    }
+    // pause → refused
+    let ix = Instruction::new_with_bytes(t.pid, &[3u8, 1], vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let ix = launch_quoted_ix(&t, &p, |_| {});
+    assert!(send_cb(&mut t, ix, Some(&mk)).unwrap_err().contains("Custom(6004)"));
+    // nothing moved in any refused attempt
+    assert_eq!(t.svm.get_account(&p.escrow).unwrap().lamports, esc);
+    assert_eq!(tokens_of(&t, &p.eqata), held);
+    assert_eq!(stage_of(&t, &p.rebirth), 6);
+}
+
+#[test]
+fn sol_launch_refused_while_quote_launch_on() {
+    let mut t = setup();
+    begin(&mut t, SOL / 2);
+    let op = t.op.insecure_clone();
+    let ix = features_ix(&t, &op.pubkey(), 2);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let (crank, mint) = (t.crank.insecure_clone(), t.mint.insecure_clone());
+    let ix = launch_ix(&t, |_| {});
+    assert!(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap_err().contains("Custom(6013)"));
+    let ix = features_ix(&t, &op.pubkey(), 0);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let ix = launch_ix(&t, |_| {});
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap();
+}
+const FEATURE_BITS_ALL: u64 = 3;

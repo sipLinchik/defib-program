@@ -82,7 +82,7 @@ pub fn discharge_launch(program_id: &Address, accounts: &mut [AccountView], data
     if cfg.paused { return Err(DefibError::Paused.into()); }
     if !rebirth.owned_by(program_id) { return Err(DefibError::BadOwner.into()); }
     let mut rb = Rebirth::load(&rebirth.try_borrow()?)?;
-    if rb.stage != Stage::Begun as u8 { return Err(DefibError::WrongStage.into()); }
+    if rb.stage != Stage::Begun as u8 || cfg.features & FEATURE_QUOTE_LAUNCH != 0 { return Err(DefibError::WrongStage.into()); }
     let n_le = rb.n.to_le_bytes();
     expect_pda(rebirth, &[SEED_REBIRTH, &n_le], rb.bump, program_id)?;
     expect_pda(escrow, &[SEED_ESCROW, &n_le], rb.escrow_bump, program_id)?;

@@ -16,6 +16,7 @@ pub mod burn;
 pub mod error;
 pub mod heart;
 pub mod launch;
+pub mod quote_launch;
 pub mod state;
 pub mod sys;
 
@@ -48,6 +49,8 @@ pub enum Ix {
     BurnDefib = 9,
     InitHeart = 10,
     SetFeatures = 11,
+    DischargeQuoteBuy = 12,
+    DischargeLaunchQuoted = 13,
 }
 
 pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -65,6 +68,8 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         9 => burn::burn_defib(program_id, accounts, rest),
         10 => launch::init_heart(program_id, accounts),
         11 => set_features(program_id, accounts, rest),
+        12 => quote_launch::discharge_quote_buy(program_id, accounts, rest),
+        13 => quote_launch::discharge_launch_quoted(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

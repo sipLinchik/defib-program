@@ -18,6 +18,52 @@ const N_BUY: usize = 18;
 ///   + mode 1 (curve): ATA create (6) + pump buy (18) + ATA program
 ///   + mode 3 (PumpSwap): WSOL ATA create (6) + base ATA create (6) + pump_amm buy (n)
 /// data: mode u8, [n u8 for mode 3]
+/// Buy the (already checked) $DEFIB mint with `amt` lamports of the PDA `vault` (signing with `vault_seeds`) into its
+/// ATA `ata`: mode 1 = bonding curve (ATA create (6) + pump buy (18)), mode 3 = canonical PumpSwap pool
+/// (WSOL ATA (6) + base ATA (6) + pump_amm buy (n)). Price is read on-chain; 2% slippage guard. Returns tokens bought.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buy_defib(vault: &AccountView, vault_seeds: &[&[u8]], mint: &AccountView, ata: &AccountView, curve: &AccountView,
+                        token: &AccountView, segs: &[AccountView], mode: u8, n_amm: usize, amt: u64) -> Result<u64, ProgramError> {
+    if !crate::amm::is_token_program(token.address()) || !mint.owned_by(token.address()) { return Err(DefibError::BadProgram.into()); }
+    let (vtok, vsol) = if mode == 3 {
+        crate::amm::check_pool(curve, mint.address())?; // `curve` slot holds the canonical PumpSwap pool
+        crate::amm::reserves(curve, &segs[2 * crate::amm::N_ATA..2 * crate::amm::N_ATA + n_amm])?
+    } else {
+        let (curve_addr, _) = Address::find_program_address(&[b"bonding-curve", mint.address().as_ref()], &PUMP);
+        if curve.address() != &curve_addr || !curve.owned_by(&PUMP) { return Err(DefibError::BadPda.into()); }
+        let d = curve.try_borrow()?;
+        if d.len() < 49 { return Err(DefibError::BadAccountData.into()); }
+        if d[48] != 0 { return Err(DefibError::WrongStage.into()); } // migrated → mode 3
+        (u64::from_le_bytes(d[8..16].try_into().unwrap()) as u128, u64::from_le_bytes(d[16..24].try_into().unwrap()) as u128)
+    };
+    if vtok == 0 || vsol == 0 { return Err(DefibError::BadAccountData.into()); }
+    let vaddr = *vault.address();
+    let (want_ata, _) = Address::find_program_address(&[vaddr.as_ref(), token.address().as_ref(), mint.address().as_ref()], &ATA_PROGRAM);
+    if ata.address() != &want_ata { return Err(DefibError::BadPda.into()); }
+    let net = amt as u128 * 9_875 / 10_000;
+    let expected = vtok - vsol * vtok / (vsol + net);
+    let min_out = (expected * 9_800 / 10_000).max(1) as u64;
+    let before = token_balance(ata);
+    if mode == 3 {
+        crate::amm::buy(vault, vault_seeds, ata, mint.address(), segs, n_amm, amt, min_out)?;
+    } else {
+        let (s_ata, rest) = segs.split_at(N_ATA);
+        let s_buy = &rest[..N_BUY];
+        let same = |a: &AccountView, b: &Address| a.address() == b;
+        if !same(&s_ata[0], &vaddr) || !same(&s_ata[1], ata.address()) || !same(&s_ata[2], &vaddr) || !same(&s_ata[3], mint.address())
+            || !same(&s_buy[2], mint.address()) || !same(&s_buy[5], ata.address()) || !same(&s_buy[6], &vaddr) || !same(&s_buy[11], &PUMP)
+        { return Err(DefibError::BadPda.into()); }
+        let seeds: Vec<Seed> = vault_seeds.iter().map(|s| Seed::from(*s)).collect();
+        cpi_slice(&ATA_PROGRAM, &[1], s_ata, &vaddr, &seeds)?;
+        let mut d = [0u8; 26];
+        d[..8].copy_from_slice(&D_BUY_EXACT_SOL_IN);
+        d[8..16].copy_from_slice(&amt.to_le_bytes());
+        d[16..24].copy_from_slice(&min_out.to_le_bytes());
+        cpi_slice(&PUMP, &d, s_buy, &vaddr, &seeds)?;
+    }
+    Ok(token_balance(ata).saturating_sub(before))
+}
+
 pub fn burn_defib(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mode = *data.first().ok_or(ProgramError::InvalidInstructionData)?;
     if mode == 4 { return burn_held(program_id, accounts); }
@@ -34,57 +80,15 @@ pub fn burn_defib(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     if cfg.paused { return Err(DefibError::Paused.into()); }
     if !cfg.defib_mint_set || mint.address() != &cfg.defib_mint { return Err(DefibError::BadAccountData.into()); }
     expect_pda(vault, &[SEED_BURN], cfg.burn_bump, program_id)?;
-    if !crate::amm::is_token_program(token.address()) || !mint.owned_by(token.address()) { return Err(DefibError::BadProgram.into()); }
-    let (vtok, vsol) = if mode == 3 {
-        crate::amm::check_pool(curve, mint.address())?; // `curve` slot holds the canonical PumpSwap pool
-        crate::amm::reserves(curve, &segs[2 * crate::amm::N_ATA..2 * crate::amm::N_ATA + n_amm])?
-    } else {
-        let (curve_addr, _) = Address::find_program_address(&[b"bonding-curve", mint.address().as_ref()], &PUMP);
-        if curve.address() != &curve_addr || !curve.owned_by(&PUMP) { return Err(DefibError::BadPda.into()); }
-        let d = curve.try_borrow()?;
-        if d.len() < 49 { return Err(DefibError::BadAccountData.into()); }
-        if d[48] != 0 { return Err(DefibError::WrongStage.into()); } // migrated → mode 3
-        (u64::from_le_bytes(d[8..16].try_into().unwrap()) as u128, u64::from_le_bytes(d[16..24].try_into().unwrap()) as u128)
-    };
-    if vtok == 0 || vsol == 0 { return Err(DefibError::BadAccountData.into()); }
-    let (want_ata, _) = Address::find_program_address(&[vault.address().as_ref(), token.address().as_ref(), mint.address().as_ref()], &ATA_PROGRAM);
-    if ata.address() != &want_ata { return Err(DefibError::BadPda.into()); }
-
-    let vaddr = *vault.address();
-    if mode == 1 {
-    let (s_ata, rest) = segs.split_at(N_ATA);
-    let s_buy = &rest[..N_BUY];
-    let same = |a: &AccountView, b: &Address| a.address() == b;
-    if !same(&s_ata[0], &vaddr) || !same(&s_ata[1], ata.address()) || !same(&s_ata[2], &vaddr) || !same(&s_ata[3], mint.address())
-        || !same(&s_buy[2], mint.address()) || !same(&s_buy[5], ata.address()) || !same(&s_buy[6], &vaddr) || !same(&s_buy[11], &PUMP)
-    { return Err(DefibError::BadPda.into()); }
-    }
-
     let rent = Rent::get()?;
     // vault base + its ATA + buffer for accounts pump creates for a new buyer (≈0.00095 SOL)
     let keep = rent.try_minimum_balance(0)? + rent.try_minimum_balance(170)? + crate::launch::TRADE_BUFFER;
     let amt = vault.lamports().saturating_sub(keep);
     if amt < MIN_BURN_BUY { return Err(DefibError::BelowThreshold.into()); }
-
     let bb = [cfg.burn_bump];
     let seeds = [Seed::from(SEED_BURN), Seed::from(&bb)];
-    let net = amt as u128 * 9_875 / 10_000;
-    let expected = vtok - vsol * vtok / (vsol + net);
-    let min_out = (expected * 9_800 / 10_000).max(1) as u64;
-    let before = token_balance(ata);
-    if mode == 3 {
-        crate::amm::buy(vault, &[SEED_BURN, &bb], ata, mint.address(), segs, n_amm, amt, min_out)?;
-    } else {
-        let (s_ata, rest) = segs.split_at(N_ATA);
-        let s_buy = &rest[..N_BUY];
-        cpi_slice(&ATA_PROGRAM, &[1], s_ata, &vaddr, &seeds)?;
-        let mut d = [0u8; 26];
-        d[..8].copy_from_slice(&D_BUY_EXACT_SOL_IN);
-        d[8..16].copy_from_slice(&amt.to_le_bytes());
-        d[16..24].copy_from_slice(&min_out.to_le_bytes());
-        cpi_slice(&PUMP, &d, s_buy, &vaddr, &seeds)?;
-    }
-    let bought = token_balance(ata).saturating_sub(before);
+    let vaddr = *vault.address();
+    let bought = buy_defib(vault, &[SEED_BURN, &bb], mint, ata, curve, token, segs, mode, n_amm, amt)?;
     // burn everything the vault holds (incl. any dust from earlier)
     let all = token_balance(ata);
     if all > 0 {

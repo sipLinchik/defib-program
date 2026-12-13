@@ -322,7 +322,7 @@ mod tests {
 }
 
 /// pump buy/sell v2 account roles we rely on: base/quote mints, the curve, the heart as user, its ATAs, the program.
-fn quote_roles(seg: &[AccountView], base: &Address, quote: &Address, user: &Address, base_ata: &Address, curve: &Address, prog_idx: usize) -> ProgramResult {
+pub(crate) fn quote_roles(seg: &[AccountView], base: &Address, quote: &Address, user: &Address, base_ata: &Address, curve: &Address, prog_idx: usize) -> ProgramResult {
     let at = |i: usize| seg.get(i).map(|a| *a.address());
     let ok = at(1) == Some(*base) && at(2) == Some(*quote) && at(10) == Some(*curve) && at(13) == Some(*user)
         && at(14) == Some(*base_ata) && at(prog_idx) == Some(PUMP);

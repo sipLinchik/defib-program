@@ -117,8 +117,11 @@ pub const CONFIG_LEN: usize = 2 + 5 + 32 * 3 + PARAMS_LEN + 8 * 6 + 64 /* featur
 
 /// Feature bit: support for pump coins quoted in a token (not SOL). Off by default.
 pub const FEATURE_QUOTE_ASSETS: u64 = 1;
+/// Feature bit: rebirths launch quoted in the buyback token (`discharge_quote_buy` + `discharge_launch_quoted`;
+/// the SOL `discharge_launch` is refused while it is on). Off by default.
+pub const FEATURE_QUOTE_LAUNCH: u64 = 2;
 /// All bits the program knows; `set_features` rejects anything else.
-pub const FEATURES_KNOWN: u64 = FEATURE_QUOTE_ASSETS;
+pub const FEATURES_KNOWN: u64 = FEATURE_QUOTE_ASSETS | FEATURE_QUOTE_LAUNCH;
 
 impl Config {
     pub fn load(data: &[u8]) -> Result<Self, ProgramError> {
@@ -198,7 +201,7 @@ pub const URI_MAX: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Stage { Begun = 1, Launched = 2, Bought = 3, Airdropped = 4, Done = 5 }
+pub enum Stage { Begun = 1, Launched = 2, Bought = 3, Airdropped = 4, Done = 5, QuoteReady = 6 }
 
 /// One discharge. PDA ["rebirth", n_le]. Escrow (system PDA) ["escrow", n_le] holds the charge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
