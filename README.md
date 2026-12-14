@@ -3,7 +3,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.png">
-      <img alt="Defib — dead coins come back with a heartbeat" src=".github/assets/banner-light.png" width="100%">
+      <img alt="Defib — dead coins get a second life" src=".github/assets/banner-light.png" width="100%">
     </picture>
   </a>
 </p>
@@ -34,6 +34,11 @@ program; nothing can be withdrawn by anyone.
 
 ## How it works
 
+<p align="center"><img alt="Vote → Charge → Rebirth → Heart" src=".github/assets/how-it-works.png" width="100%"></p>
+
+<details>
+<summary>Money flow</summary>
+
 ```mermaid
 flowchart LR
     A["$DEFIB trading fees"] -->|100%| B(("⚡ Charge"))
@@ -44,6 +49,8 @@ flowchart LR
     E -->|"creator fees 20%"| G["🔥 Buy back & burn $DEFIB"]
     F -->|"dip buys / strength sells"| E
 ```
+
+</details>
 
 ## Program
 
