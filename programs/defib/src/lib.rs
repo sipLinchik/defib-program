@@ -278,6 +278,7 @@ fn discharge_begin(program_id: &Address, accounts: &mut [AccountView], data: &[u
     let rb = Rebirth {
         bump: rb_bump, escrow_bump: es_bump, stage: Stage::Begun as u8, n, original_mint, new_mint: Address::default(),
         result_hash, airdrop_root, escrow_amount: amount, created_ts: now, name, name_len, symbol, symbol_len, uri, uri_len,
+        airdrop_done: 0, airdrop_total: 0,
     };
     rb.store(&mut rebirth.try_borrow_mut()?)?;
 

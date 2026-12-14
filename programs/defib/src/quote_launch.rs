@@ -21,7 +21,7 @@ const D_BUY_EXACT_QUOTE_IN_V2: [u8; 8] = [194, 171, 28, 70, 104, 77, 91, 47];
 /// accounts, fee-sharing config, 4 token accounts, heart state, buyer accounts). Whatever is left after the launch
 /// goes to the heart vault, so nothing is lost.
 pub const LAUNCH_SOL_RESERVE: u64 = 20_000_000;
-const AIRDROP_SLOTS: u64 = 10;
+const AIRDROP_SLOTS: u64 = 20;
 const TOKEN22_ACCOUNT_LEN: usize = 170;
 const N_ATA: usize = 6;
 const N_SHARING: usize = 13;

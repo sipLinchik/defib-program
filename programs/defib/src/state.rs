@@ -224,6 +224,10 @@ pub struct Rebirth {
     pub symbol_len: u8,
     pub uri: [u8; URI_MAX],
     pub uri_len: u8,
+    /// airdrop progress (in the former reserved tail): recipients already paid, and the escrow token balance
+    /// when the first batch ran (pro-rata base). Zero for rebirths created before batching.
+    pub airdrop_done: u8,
+    pub airdrop_total: u64,
 }
 
 pub const REBIRTH_LEN: usize = 2 + 3 + 8 + 32 * 4 + 8 + 8 + NAME_MAX + 1 + SYMBOL_MAX + 1 + URI_MAX + 1 + 64;
@@ -238,11 +242,12 @@ impl Rebirth {
             bump: r.u8()?, escrow_bump: r.u8()?, stage: r.u8()?, n: r.u64()?, original_mint: r.addr()?,
             new_mint: r.addr()?, result_hash: r.addr()?.to_bytes(), airdrop_root: r.addr()?.to_bytes(),
             escrow_amount: r.u64()?, created_ts: r.i64()?, name: [0; NAME_MAX], name_len: 0,
-            symbol: [0; SYMBOL_MAX], symbol_len: 0, uri: [0; URI_MAX], uri_len: 0,
+            symbol: [0; SYMBOL_MAX], symbol_len: 0, uri: [0; URI_MAX], uri_len: 0, airdrop_done: 0, airdrop_total: 0,
         };
         x.name.copy_from_slice(r.bytes(NAME_MAX)?); x.name_len = r.u8()?;
         x.symbol.copy_from_slice(r.bytes(SYMBOL_MAX)?); x.symbol_len = r.u8()?;
         x.uri.copy_from_slice(r.bytes(URI_MAX)?); x.uri_len = r.u8()?;
+        x.airdrop_done = r.u8()?; x.airdrop_total = r.u64()?;
         Ok(x)
     }
 
@@ -254,6 +259,6 @@ impl Rebirth {
         w.u8(self.bump)?; w.u8(self.escrow_bump)?; w.u8(self.stage)?; w.u64(self.n)?; w.addr(&self.original_mint)?;
         w.addr(&self.new_mint)?; w.bytes(&self.result_hash)?; w.bytes(&self.airdrop_root)?; w.u64(self.escrow_amount)?;
         w.i64(self.created_ts)?; w.bytes(&self.name)?; w.u8(self.name_len)?; w.bytes(&self.symbol)?;
-        w.u8(self.symbol_len)?; w.bytes(&self.uri)?; w.u8(self.uri_len)
+        w.u8(self.symbol_len)?; w.bytes(&self.uri)?; w.u8(self.uri_len)?; w.u8(self.airdrop_done)?; w.u64(self.airdrop_total)
     }
 }
