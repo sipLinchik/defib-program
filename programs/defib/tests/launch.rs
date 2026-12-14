@@ -1113,6 +1113,9 @@ fn heart_quoted_amm_modes_reject_foreign_accounts_and_need_the_feature() {
         let e = qtick(&mut t, ix).unwrap_err();
         assert!(e.contains(code), "{what}: {e}");
     }
+    // the crank's support probe: mode 7 with no accounts asks for more accounts (an old program says InvalidInstructionData)
+    let probe = Instruction::new_with_bytes(t.pid, &[8, 7, 17], vec![AccountMeta::new(t.crank.pubkey(), true)]);
+    assert!(qtick(&mut t, probe).unwrap_err().contains("NotEnoughAccountKeys"));
     // feature off → refused
     let ix = features_ix(&t, &op.pubkey(), 0);
     send(&mut t.svm, &[ix], &[&op]).unwrap();
