@@ -1,9 +1,9 @@
 <p align="center">
   <a href="https://usedefib.com">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.png">
-      <img alt="Defib — dead coins get a second life" src=".github/assets/banner-light.png" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/defib-banner-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/defib-banner-light.png">
+      <img alt="Defib — dead coins get a second life" src=".github/assets/defib-banner-light.png" width="100%">
     </picture>
   </a>
 </p>
@@ -32,9 +32,8 @@ are airdropped to the original coin's top holders, and the new coin gets a **hea
 its own creator fees. 20% of every Reborn's fees buy back and burn `$DEFIB`. Everything below is enforced by this
 program; nothing can be withdrawn by anyone.
 
-## How it works
-
-<p align="center"><img alt="Vote → Charge → Rebirth → Heart" src=".github/assets/how-it-works.png" width="100%"></p>
+<a id="how-it-works"></a>
+<p align="center"><img alt="How it works: Vote → Charge → Rebirth → Heart" src=".github/assets/how-it-works.png" width="100%"></p>
 
 <details>
 <summary>Money flow</summary>
