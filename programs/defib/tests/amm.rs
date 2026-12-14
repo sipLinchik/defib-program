@@ -226,7 +226,7 @@ fn escrow_swaps_charge_on_pumpswap_for_a_quoted_rebirth() {
     assert!(got > 0, "escrow holds the buyback token");
     // the escrow kept exactly: base + airdrop reserve + launch reserve + its token account + trade buffer
     let rent = |n: usize| t.svm.minimum_balance_for_rent_exemption(n);
-    let keep = rent(0) + 10 * rent(170) + 20_000_000 + rent(170) + 3_000_000;
+    let keep = rent(0) + 20 * rent(170) + 20_000_000 + rent(170) + 3_000_000;
     let left = t.svm.get_account(&escrow).unwrap().lamports;
     assert!(left <= keep && left + 5_000_000 >= keep, "escrow kept {left}, expected ≈{keep} (ATA rents paid from it)");
     // a second swap is refused (stage moved on)

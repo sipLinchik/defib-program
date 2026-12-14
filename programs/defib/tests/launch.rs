@@ -264,6 +264,119 @@ fn airdrop_follows_committed_list_to_real_holders() {
     assert!({ let ix = airdrop_ix(&t, &rs, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.unwrap_err().contains("Custom(6013)"));
 }
 
+fn holding_in(svm: &mut LiteSVM, mint: &Address, owner: &Address, amount: u64, token_prog: Address) -> Address {
+    let acc = holding(svm, mint, owner, amount);
+    let mut x = svm.get_account(&acc).unwrap(); x.owner = token_prog; svm.set_account(acc, x).unwrap();
+    acc
+}
+
+/// batch of the airdrop: full list in data (root check), accounts only for recipients start..start+k
+fn airdrop_batch_ix(t: &T, list: &[(Address, u16)], holdings: &[Address], start: usize, k: usize) -> Instruction {
+    let mut ix = airdrop_ix(t, &list[start..start + k], &holdings[start..start + k]);
+    ix.data = vec![7u8]; ix.data.extend(list_bytes(list)); ix.data.push(start as u8);
+    ix
+}
+
+/// "Hold $DEFIB, get every revival": 20 recipients = top-10 of the original + top-10 $DEFIB holders. A recipient's
+/// holding may be of the original coin OR of the set $DEFIB mint; anything else is refused. 20 × 3 accounts exceed
+/// the 64-account lock limit of one mainnet tx, so the airdrop runs in batches with on-chain progress.
+#[test]
+fn airdrop_20_recipients_original_and_defib_holders() {
+    let mut t = setup();
+    let original = Address::new_unique();
+    let defib = Address::new_unique();
+    // uneven shares summing to 10_000 (the server caps one wallet at 25%)
+    let mut rs: Vec<(Address, u16)> = (0..20).map(|i| (Address::new_unique(), if i == 0 { 2_500 } else if i < 10 { 400 } else { 390 })).collect();
+    let s: u32 = rs.iter().map(|r| r.1 as u32).sum(); rs[19].1 += (10_000 - s) as u16;
+    launched(&mut t, &rs, original);
+    // even = original holder (SPL token account), odd = $DEFIB holder (Token-2022 account, as pump mints are)
+    let holds: Vec<Address> = rs.iter().enumerate().map(|(i, (o, _))| if i % 2 == 0 { holding(&mut t.svm, &original, o, 1_000) }
+        else { holding_in(&mut t.svm, &defib, o, 5_000, T22) }).collect();
+    let crank = t.crank.insecure_clone();
+    let mint = t.mint.pubkey();
+    let escrow = pda(&[b"escrow", &0u64.to_le_bytes()], &t.pid);
+    let total = u64::from_le_bytes(t.svm.get_account(&ata_of(&escrow, &mint)).unwrap().data[64..72].try_into().unwrap());
+    let run = |t: &mut T, list: &[(Address, u16)], h: &[Address], start: usize, k: usize| {
+        let ix = airdrop_batch_ix(t, list, h, start, k); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) };
+    let err = |r: Result<u64, String>, want: &str| { let e = r.unwrap_err(); assert!(e.contains(want), "want {want}: {e}"); };
+
+    // all 20 in one tx: 72 accounts > 64 locks (mainnet: increase_tx_account_lock_limit inactive)
+    err({ let ix = airdrop_ix(&t, &rs, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }, "TooManyAccountLocks");
+    // $DEFIB mint not set yet → a $DEFIB holding is just "another coin" → refused
+    err(run(&mut t, &rs, &holds, 0, 10), "Custom(6007)");
+    let op = t.op.insecure_clone();
+    let ix = Instruction::new_with_bytes(t.pid, &[&[2u8][..], defib.as_ref()].concat(), vec![AccountMeta::new_readonly(op.pubkey(), true), AccountMeta::new(pda(&[b"config"], &t.pid), false)]);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    // wrong mint (neither original nor $DEFIB) → refused
+    let mut h = holds.clone(); h[7] = holding_in(&mut t.svm, &Address::new_unique(), &rs[7].0, 5_000, T22);
+    err(run(&mut t, &rs, &h, 0, 10), "Custom(6007)");
+    // $DEFIB account of somebody else → refused
+    let mut h = holds.clone(); h[5] = holding_in(&mut t.svm, &defib, &Address::new_unique(), 5_000, T22);
+    err(run(&mut t, &rs, &h, 0, 10), "Custom(6007)");
+    // empty $DEFIB account → refused
+    let mut h = holds.clone(); h[3] = holding_in(&mut t.svm, &defib, &rs[3].0, 0, T22);
+    err(run(&mut t, &rs, &h, 0, 10), "Custom(6007)");
+    // a "token account" of a foreign program → refused
+    let mut h = holds.clone(); h[1] = holding_in(&mut t.svm, &defib, &rs[1].0, 5_000, Address::new_unique());
+    err(run(&mut t, &rs, &h, 0, 10), "Custom(6006)");
+    // skipping ahead (start ≠ progress) → refused; start past the end → refused
+    err(run(&mut t, &rs, &holds, 10, 10), "Custom(6007)");
+    let mut ix = airdrop_batch_ix(&t, &rs, &holds, 0, 10); *ix.data.last_mut().unwrap() = 20;
+    err(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]), "InvalidInstructionData");
+    // 21 recipients → refused by the program limit
+    let mut r21 = rs.clone(); r21.push((Address::new_unique(), 0));
+    let mut h21 = holds.clone(); h21.push(holding(&mut t.svm, &original, &r21[20].0, 1));
+    err(run(&mut t, &r21, &h21, 0, 10), "InvalidInstructionData");
+
+    // tx size of a 10-recipient batch with the per-rebirth ALT (all non-program accounts in the table)
+    let ix = airdrop_batch_ix(&t, &rs, &holds, 10, 10);
+    let progs = [t.pid, Address::from_str_const("ComputeBudget111111111111111111111111111111")];
+    let alt = solana_message::AddressLookupTableAccount { key: Address::new_unique(),
+        addresses: ix.accounts.iter().map(|m| m.pubkey).filter(|k| *k != crank.pubkey() && !progs.contains(k)).collect() };
+    let m = solana_message::v0::Message::try_compile(&crank.pubkey(), &[solana_compute_budget(1_400_000), ix], &[alt], t.svm.latest_blockhash()).unwrap();
+    let size = 1 + 64 + solana_message::VersionedMessage::V0(m).serialize().len();
+    println!("airdrop batch(10 of 20) v0 tx size with ALT = {size} bytes");
+    assert!(size <= 1232, "airdrop batch tx {size} B > 1232");
+
+    let heart = pda(&[b"heart", mint.as_ref()], &t.pid);
+    // the launch spends part of the reserve (heart state, pump buy accounts); the crank tops up the shortfall first (as on prod)
+    let need = t.svm.minimum_balance_for_rent_exemption(0) + 20 * t.svm.minimum_balance_for_rent_exemption(170);
+    let have = t.svm.get_balance(&escrow).unwrap();
+    println!("escrow before airdrop {have}, needs {need} for 20 ATAs");
+    if have < need { t.svm.airdrop(&escrow, need - have).unwrap(); }
+    let heart0 = t.svm.get_balance(&heart).unwrap();
+    let cu1 = run(&mut t, &rs, &holds, 0, 10).expect("batch 1: recipients 0..10");
+    assert_eq!(t.svm.get_account(&pda(&[b"rebirth", &0u64.to_le_bytes()], &t.pid)).unwrap().data[4], 2, "still Launched between batches");
+    err(run(&mut t, &rs, &holds, 0, 10), "Custom(6007)"); // batch 1 again → nobody is paid twice
+    assert_eq!(t.svm.get_balance(&heart).unwrap(), heart0, "reserve stays in escrow until the last batch");
+    println!("between batches: escrow {} lamports, escrow tokens {}, total {total}", t.svm.get_balance(&escrow).unwrap(), tokens_of(&t, &ata_of(&escrow, &mint)));
+    let cu2 = run(&mut t, &rs, &holds, 10, 10).expect("batch 2: recipients 10..20");
+    println!("airdrop(20) in 2 batches: CU = {cu1} + {cu2}");
+    assert!(cu1 < 1_400_000 && cu2 < 1_400_000);
+    let got: Vec<u64> = rs.iter().map(|(o, _)| u64::from_le_bytes(t.svm.get_account(&ata_of(o, &mint)).unwrap().data[64..72].try_into().unwrap())).collect();
+    assert_eq!(got.iter().sum::<u64>(), total, "all tokens distributed");
+    for i in 0..19 { assert_eq!(got[i], (total as u128 * rs[i].1 as u128 / 10_000) as u64, "pro rata #{i}"); }
+    assert_eq!(t.svm.get_balance(&escrow).unwrap_or(0), 0, "escrow reserve covered 20 ATAs and was emptied");
+    assert!(t.svm.get_balance(&heart).unwrap() > heart0, "unused reserve went to the heart");
+    assert_eq!(t.svm.get_account(&pda(&[b"rebirth", &0u64.to_le_bytes()], &t.pid)).unwrap().data[4], 5, "stage Done");
+    err(run(&mut t, &rs, &holds, 10, 10), "Custom(6013)"); // replay
+}
+
+/// the single-tx airdrop of the old layout (no `start` byte) still works for 10 recipients — the most one tx can carry:
+/// each recipient costs 6 instruction-trace entries (ATA create + 3 inner + system + transfer), the trace limit is 64.
+#[test]
+fn airdrop_10_recipients_single_tx_legacy_layout() {
+    let mut t = setup();
+    let original = Address::new_unique();
+    let rs: Vec<(Address, u16)> = (0..10).map(|_| (Address::new_unique(), 1_000)).collect();
+    launched(&mut t, &rs, original);
+    let holds: Vec<Address> = rs.iter().map(|(o, _)| holding(&mut t.svm, &original, o, 1)).collect();
+    let crank = t.crank.insecure_clone();
+    let cu = { let ix = airdrop_ix(&t, &rs, &holds); send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]) }.expect("10 in one tx");
+    println!("airdrop(10) single tx CU = {cu}");
+    assert_eq!(t.svm.get_account(&pda(&[b"rebirth", &0u64.to_le_bytes()], &t.pid)).unwrap().data[4], 5, "stage Done");
+}
+
 // ---------------- heart_tick on the real curve ----------------
 use solana_clock::Clock;
 
@@ -861,9 +974,9 @@ fn pair_launch_buys_quote_then_launches_locked_and_funds_heart_in_quote() {
     assert_eq!(u64::from_le_bytes(hs.data[35..43].try_into().unwrap()), cap);
     // escrow keeps exactly the airdrop reserve; the rest of the SOL went to the heart
     let rent = |n: usize| t.svm.minimum_balance_for_rent_exemption(n);
-    assert_eq!(t.svm.get_account(&p.escrow).unwrap().lamports, rent(0) + 10 * rent(170));
+    assert_eq!(t.svm.get_account(&p.escrow).unwrap().lamports, rent(0) + 20 * rent(170));
     let hv = t.svm.get_account(&p.heart).unwrap().lamports;
-    println!("heart SOL after quoted launch {hv}, escrow spent on launch {}", esc1 - rent(0) - 10 * rent(170) - (hv - rent(0)));
+    println!("heart SOL after quoted launch {hv}, escrow spent on launch {}", esc1 - rent(0) - 20 * rent(170) - (hv - rent(0)));
     assert!(hv > rent(0));
     // burn vault's buyback-token account exists for its 20% share
     assert!(t.svm.get_account(&ata_of(&pda(&[b"burn"], &t.pid), &t.mint.pubkey())).is_some());

@@ -40,8 +40,8 @@ pub const SEED_HEART: &[u8] = b"heart";
 pub const SEED_HEART_STATE: &[u8] = b"heart_state";
 pub const HEART_STATE_DISC: u8 = 0xD3;
 pub const HEART_STATE_LEN: usize = 160;
-/// ATAs the airdrop may need to create (top-10), reserved in escrow before the buy.
-const AIRDROP_SLOTS: usize = 10;
+/// ATAs the airdrop may need to create (top-20: original + $DEFIB holders), reserved in escrow before the buy.
+const AIRDROP_SLOTS: usize = 20;
 const TOKEN22_ACCOUNT_LEN: usize = 170;
 
 /// Invoke `program` with `accs` as the account list; `escrow` signs via its seeds.

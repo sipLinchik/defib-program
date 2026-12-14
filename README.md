@@ -2,7 +2,7 @@
 
 On-chain program of **Defib** (https://usedefib.com): fees of $DEFIB fill a charge; when the charge reaches its
 threshold, a dead pump.fun coin is reborn as `<Name> Reborn` with its own **heart** (an on-chain market maker),
-the tokens bought at launch are airdropped to the original's top holders, and 20% of every Reborn's creator fees
+the tokens bought at launch are airdropped to the top holders of the original and of $DEFIB, and 20% of every Reborn's creator fees
 buy back and burn $DEFIB.
 
 - Program id: `H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP` (mainnet & devnet)
@@ -16,7 +16,8 @@ buy back and burn $DEFIB.
   (`Params::validate`), pause/unpause, and set the $DEFIB mint **exactly once**.
 - `selector` (server key) can only name the winner coin and the airdrop list of a discharge. The airdrop list is
   committed as `sha256(count || (owner || bps)*)` at `discharge_begin`; `airdrop` only follows that list, and every
-  recipient must hold the original coin at airdrop time.
+  recipient must hold the original coin or $DEFIB (once its mint is set) at airdrop time. Up to 20 recipients
+  (top holders of the original + top $DEFIB holders), paid in batches of ≤ 10 with progress stored on-chain.
 - Reborn coins are created by CPI with a program PDA as creator; their creator-fee sharing is set **once** to
   [heart vault 80% / burn vault 20%] inside the same instruction and verified afterwards (pump_fees allows a single
   update, then `admin_revoked = true`).
@@ -33,7 +34,7 @@ buy back and burn $DEFIB.
 | 4 | `sync_charge` | anyone | account charge inflow, EMA of fee flow, quiet easing of threshold |
 | 5 | `discharge_begin` | selector | charge ≥ threshold → whole charge into escrow `Rebirth(n)`, commit result & airdrop hashes |
 | 6 | `discharge_launch` | anyone (+ new mint keypair) | atomic: pump `create_v2` → fee sharing → lock 80/20 → first buy → heart capital |
-| 7 | `airdrop` | anyone | distribute the bought tokens by the committed list |
+| 7 | `airdrop` | anyone | distribute the bought tokens by the committed list (in batches; nobody is paid twice) |
 | 8 | `heart_tick` | anyone | DIP_BUY (+burn) / STRENGTH_SELL / QUIET on the curve (modes 1/2) or PumpSwap (3/4) |
 | 9 | `burn_defib` | anyone | burn vault buys $DEFIB (curve or PumpSwap) and burns it |
 | 10 | `init_heart` | anyone | heart for any coin whose fee sharing is locked to [heart 80 / burn 20] |
