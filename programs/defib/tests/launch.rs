@@ -323,6 +323,9 @@ fn airdrop_20_recipients_original_and_defib_holders() {
     err(run(&mut t, &rs, &holds, 10, 10), "Custom(6007)");
     let mut ix = airdrop_batch_ix(&t, &rs, &holds, 0, 10); *ix.data.last_mut().unwrap() = 20;
     err(send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank]), "InvalidInstructionData");
+    // the server's read-only probe: 11 recipients, no recipient accounts → NotEnoughAccountKeys (old program: InvalidInstructionData)
+    let mut probe = airdrop_ix(&t, &[], &[]); probe.data = [&[7u8, 11][..], &[0u8; 11 * 34][..]].concat();
+    err(send(&mut t.svm, &[probe], &[&crank]), "NotEnoughAccountKeys");
     // 21 recipients → refused by the program limit
     let mut r21 = rs.clone(); r21.push((Address::new_unique(), 0));
     let mut h21 = holds.clone(); h21.push(holding(&mut t.svm, &original, &r21[20].0, 1));
