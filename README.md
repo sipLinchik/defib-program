@@ -47,7 +47,7 @@ flowchart LR
 
 ## Program
 
-| | |
+| | Address |
 |---|---|
 | **Program ID** | [`H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP`](https://solscan.io/account/H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP) (mainnet) |
 | **Upgrade authority** | Squads v4 vault [`GpDrKk8Zp3ZN8m6rbp3NEZhdYgVe9Gpb2B5yzki42iKm`](https://solscan.io/account/GpDrKk8Zp3ZN8m6rbp3NEZhdYgVe9Gpb2B5yzki42iKm), multisig [`FMjRz9…8ycQ`](https://app.squads.so/squads/FMjRz9Ksy1r25eP4xKU7uHApZmU8yXxNuWy4FYCp8ycQ/home), **2-of-2** |
@@ -110,36 +110,24 @@ solana program show H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP -u mainnet-beta
 ## Architecture
 
 ```mermaid
-flowchart TB
-    subgraph keys["Keys"]
-        OP["operator<br/>pause · bounded params"]
-        SEL["selector<br/>coin + airdrop commit"]
-        ANY["anyone<br/>permissionless crank"]
-    end
+flowchart LR
+    SQ["Squads 2/2"] -.->|upgrade authority| prog
+    OP["operator<br/>pause · bounded params"] --> CFG
+    SEL["selector<br/>coin + airdrop commit"] --> RB
+    CR["anyone<br/>permissionless crank"] -.->|"sync · launch · airdrop · tick · burn"| prog
     subgraph prog["Defib program · H1XTqT…C2tP"]
         CFG[("Config")]
-        CH[("Charge vault")]
-        RB[("Rebirth n + Escrow n")]
-        HV[("Heart vault + state<br/>per mint")]
+        CH[("Charge vault")] -->|discharge| RB[("Rebirth n<br/>+ Escrow n")]
+        HV[("Heart vault<br/>per mint")]
         BV[("Burn vault")]
     end
-    subgraph ext["External programs"]
-        PF["pump.fun"]
-        PFF["pump fees"]
-        AMM["PumpSwap"]
-    end
-    OP --> CFG
-    SEL --> RB
-    ANY --> CH & RB & HV & BV
-    CH -->|discharge| RB
-    RB -->|create + first buy| PF
-    RB -->|lock 80/20| PFF
+    RB -->|"create + first buy"| PUMP["pump.fun / PumpSwap"]
+    RB -->|"lock fees 80/20"| FEES["pump fees"]
     RB -->|airdrop| HOLD["top holders"]
-    PFF -->|80%| HV
-    PFF -->|20%| BV
-    HV <-->|trades| PF & AMM
-    BV -->|buy + burn $DEFIB| PF & AMM
-    SQ["Squads 2/2"] -.->|upgrade authority| prog
+    FEES -->|80%| HV
+    FEES -->|20%| BV
+    HV <-->|trades| PUMP
+    BV -->|"buy + burn $DEFIB"| PUMP
 ```
 
 ### Instructions
