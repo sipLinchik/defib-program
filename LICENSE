@@ -1,0 +1,10 @@
+Copyright (c) 2026 Defib (usedefib.com). All rights reserved.
+
+This repository is published so that anyone can review the source code of the Defib on-chain program and verify
+that the program deployed on Solana mainnet at H1XTqTjK77vksJzKRXPivJMGMfwwPbhHJRRBrFM7C2tP was built from it.
+
+You may read, clone and build this code for the purposes of review, security research and build verification.
+No other rights are granted without prior written permission.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL THE AUTHORS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.
