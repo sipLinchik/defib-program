@@ -1,9 +1,9 @@
 <p align="center">
   <a href="https://usedefib.com">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/defib-banner-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset=".github/assets/defib-banner-light.png">
-      <img alt="Defib — dead coins get a second life" src=".github/assets/defib-banner-light.png" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/defib-banner-dark-v2.png">
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/defib-banner-light-v2.png">
+      <img alt="Defib — dead coins get a second life" src=".github/assets/defib-banner-light-v2.png" width="100%">
     </picture>
   </a>
 </p>
