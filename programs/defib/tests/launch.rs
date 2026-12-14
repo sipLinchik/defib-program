@@ -950,3 +950,173 @@ fn sol_launch_refused_while_quote_launch_on() {
     send(&mut t.svm, &[solana_compute_budget(1_400_000), ix], &[&crank, &mint]).unwrap();
 }
 const FEATURE_BITS_ALL: u64 = 3;
+
+// ---------------- heart_tick modes 7/8: a curve quoted in the buyback token, migrated (migrate_v2) to its coin/quote pool ----------------
+fn load_accounts(t: &mut T, f: &serde_json::Value) {
+    for (k, v) in f["accounts"].as_object().unwrap() {
+        if t.svm.get_account(&a(k)).is_some() { continue; }
+        let data = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        t.svm.set_account(a(k), Account { lamports: v["lamports"].as_u64().unwrap(), data, owner: a(v["owner"].as_str().unwrap()), executable: false, rent_epoch: 0 }).unwrap();
+    }
+}
+fn fx_ix(v: &serde_json::Value, signers: &[Address]) -> Instruction {
+    let keys = v["keys"].as_array().unwrap().iter().map(|k| {
+        let p = a(k["pubkey"].as_str().unwrap());
+        AccountMeta { pubkey: p, is_signer: k["signer"].as_bool().unwrap() && signers.contains(&p), is_writable: k["writable"].as_bool().unwrap() }
+    }).collect();
+    Instruction::new_with_bytes(a(v["program"].as_str().unwrap()), &hex::decode(v["data"].as_str().unwrap()).unwrap(), keys)
+}
+const PUMP_AMM_ID: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+
+/// quote_setup + QUOTE_ASSETS on, then a trader buys QC's whole curve with the buyback token and migrate_v2 creates the
+/// canonical QC/buyback-token PumpSwap pool (real pump + pump_amm programs). Returns the qamm fixture and the pool.
+fn qamm_setup() -> (T, Q, serde_json::Value, Address) {
+    let (mut t, q) = quote_setup();
+    let op = t.op.insecure_clone();
+    let ix = features_ix(&t, &op.pubkey(), 1);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qamm.json")).unwrap()).unwrap();
+    load_accounts(&mut t, &f);
+    let tr = Keypair::new_from_array(*crate_seed(b"defib-test-trader"));
+    t.svm.airdrop(&tr.pubkey(), 50 * SOL).unwrap();
+    let qmint = t.mint.pubkey();
+    let tq = ata_of(&tr.pubkey(), &qmint);
+    assert_eq!(qseg(&q, "traderBuy", &[])[15].pubkey, tq, "trader quote ATA");
+    send(&mut t.svm, &[ata_create(&tr.pubkey(), &tr.pubkey(), &qmint), qix(&q, "traderAta", &[tr.pubkey()])], &[&tr]).unwrap();
+    // credit the trader with buyback tokens to pay for the whole curve
+    set_tokens(&mut t, &tq, u64::MAX / 4);
+    // buy the whole remaining curve → complete
+    let real_tok = u64::from_le_bytes(t.svm.get_account(&q.curve).unwrap().data[24..32].try_into().unwrap());
+    let mut buy = qix(&q, "traderBuy", &[tr.pubkey()]);
+    buy.data[8..16].copy_from_slice(&real_tok.to_le_bytes());
+    buy.data[16..24].copy_from_slice(&(u64::MAX / 8).to_le_bytes());
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), buy], &[&tr]).expect("trader completes the quoted curve");
+    assert_eq!(t.svm.get_account(&q.curve).unwrap().data[48], 1, "curve complete");
+    // before migration: the heart can't trade (curve complete, no pool yet)
+    let ix = qtick_ix(&t, &q, 5, |_| {});
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6013)"), "complete curve refused in modes 5/6");
+    // migrate_v2 (permissionless) → canonical pool ["pool", 0, pool_authority(QC), QC, DEFIB]
+    let mig = fx_ix(&f["migrate"], &[tr.pubkey()]);
+    send(&mut t.svm, &[solana_compute_budget(1_400_000), mig], &[&tr]).expect("migrate_v2 to the quoted pool");
+    let pool = a(f["pool"].as_str().unwrap());
+    let pd = t.svm.get_account(&pool).expect("pool exists");
+    assert_eq!(pd.owner, a(PUMP_AMM_ID));
+    assert_eq!(&pd.data[43..75], q.mint.as_ref(), "base = QC");
+    assert_eq!(&pd.data[75..107], qmint.as_ref(), "quote = the buyback token");
+    (t, q, f, pool)
+}
+fn crate_seed(s: &[u8]) -> Box<[u8; 32]> {
+    use sha2::Digest;
+    Box::new(sha2::Sha256::digest(s).into())
+}
+/// heart_tick for modes 7 (buy: base ATA create + amm buy + ATA program) and 8 (sell: amm sell).
+fn qamm_tick_ix(t: &T, q: &Q, f: &serde_json::Value, pool: Address, mode: u8, tweak: impl Fn(&mut Vec<AccountMeta>)) -> Instruction {
+    let mut m = vec![
+        AccountMeta::new(t.crank.pubkey(), true), AccountMeta::new_readonly(pda(&[b"config"], &t.pid), false),
+        AccountMeta::new(pda(&[b"heart_state", q.mint.as_ref()], &t.pid), false), AccountMeta::new(q.heart, false),
+        AccountMeta::new(q.mint, false), AccountMeta::new(q.hata, false), AccountMeta::new_readonly(pool, false),
+        AccountMeta::new_readonly(SYSTEM, false), AccountMeta::new_readonly(T22, false)];
+    let list = f[if mode == 7 { "heartBuy" } else { "heartSell" }].as_array().unwrap();
+    let amm = list.iter().find(|ix| ix["program"] == PUMP_AMM_ID && ix["keys"].as_array().unwrap().len() >= 17).expect("amm swap ix");
+    let seg = fx_ix(amm, &[]).accounts;
+    let n = seg.len();
+    if mode == 7 { m.extend(ata_seg(&q.heart, &q.heart, &q.mint)); }
+    m.extend(seg);
+    if mode == 7 { m.push(AccountMeta::new_readonly(ATA, false)); }
+    tweak(&mut m);
+    Instruction::new_with_bytes(t.pid, &[8, mode, n as u8], m)
+}
+
+/// Writes the post-migration accounts the SDK needs to build the heart's amm segments (step 2 of gen-qamm-fixtures.mjs).
+#[test]
+#[ignore]
+fn dump_migrated_quoted_pool() {
+    let (t, q, f, pool) = qamm_setup();
+    let pd = t.svm.get_account(&pool).unwrap();
+    let mut keys: Vec<Address> = f["migrate"]["keys"].as_array().unwrap().iter().map(|k| a(k["pubkey"].as_str().unwrap())).collect();
+    keys.extend([pool, a(&bs58(&pd.data[139..171])), a(&bs58(&pd.data[171..203])), q.mint, t.mint.pubkey(), q.hata, q.qata, q.heart]);
+    let mut out = serde_json::Map::new();
+    for k in keys {
+        if let Some(acc) = t.svm.get_account(&k) {
+            if acc.executable { continue; }
+            out.insert(k.to_string(), serde_json::json!({ "lamports": acc.lamports, "owner": acc.owner.to_string(),
+                "data": base64::engine::general_purpose::STANDARD.encode(&acc.data) }));
+        }
+    }
+    std::fs::write("/tmp/qamm-state.json", serde_json::to_string(&serde_json::json!({ "accounts": out })).unwrap()).unwrap();
+}
+fn bs58(b: &[u8]) -> String { Address::try_from(b).unwrap().to_string() }
+
+#[test]
+fn heart_trades_on_quoted_pumpswap_pool_after_migrate_v2() {
+    let (mut t, q, f, pool) = qamm_setup();
+    // the SOL-pool modes can't be pointed at the quoted pool
+    let ix = qamm_tick_ix(&t, &q, &f, pool, 7, |_| {});
+    let mut sol_ix = ix.clone(); sol_ix.data[1] = 4;
+    assert!(qtick(&mut t, sol_ix).is_err(), "mode 4 refuses a non-WSOL pool");
+    // first tick observes only (sets ref from the pool price)
+    assert_eq!(qtick(&mut t, ix).unwrap(), "");
+    let hs = t.svm.get_account(&pda(&[b"heart_state", q.mint.as_ref()], &t.pid)).unwrap();
+    assert!(u128::from_le_bytes(hs.data[43..59].try_into().unwrap()) > 0, "ref set from the pool price");
+    // silence → QUIET buy paid from the heart's buyback-token balance, no SOL wrapping
+    warp(&mut t, 10, 100);
+    let q0 = tokens_of(&t, &q.qata);
+    let b0 = tokens_of(&t, &q.hata);
+    let sol0 = t.svm.get_account(&q.heart).unwrap().lamports;
+    let ix = qamm_tick_ix(&t, &q, &f, pool, 7, |_| {});
+    let log = qtick(&mut t, ix).unwrap();
+    assert!(log.contains("heart:QUIET:"), "{log}");
+    assert_eq!(q0 - tokens_of(&t, &q.qata), q0 * 150 / 10_000, "1.5% of the quote balance");
+    let bought = tokens_of(&t, &q.hata) - b0;
+    assert!(bought > 0, "heart got QC from the pool");
+    let sol1 = t.svm.get_account(&q.heart).unwrap().lamports;
+    assert!(sol0 - sol1 < SOL / 100, "SOL only for account rent: {}", sol0 - sol1);
+    // quote side now below the token side → QUIET sell back into the buyback token; buy segment → mode mismatch
+    set_tokens(&mut t, &q.qata, 10_000_000_000);
+    warp(&mut t, 10, 100);
+    let ix = qamm_tick_ix(&t, &q, &f, pool, 7, |_| {});
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6014)"), "decision needs the sell segment");
+    let tk = tokens_of(&t, &q.hata);
+    let ix = qamm_tick_ix(&t, &q, &f, pool, 8, |_| {});
+    let log = qtick(&mut t, ix).unwrap();
+    assert!(log.contains("heart:QUIET:"), "{log}");
+    assert!(tokens_of(&t, &q.hata) < tk, "sold QC");
+    assert!(tokens_of(&t, &q.qata) > 10_000_000_000, "received the buyback token");
+}
+
+#[test]
+fn heart_quoted_amm_modes_reject_foreign_accounts_and_need_the_feature() {
+    let (mut t, q, f, pool) = qamm_setup();
+    let op = t.op.insecure_clone();
+    let ix = qamm_tick_ix(&t, &q, &f, pool, 7, |_| {});
+    qtick(&mut t, ix).unwrap();
+    warp(&mut t, 10, 100);
+    let att = Address::new_unique();
+    let fake_prog = Address::new_unique();
+    // a pump_amm-owned copy of the pool at a foreign address
+    let fake_pool = Address::new_unique();
+    let pacc = t.svm.get_account(&pool).unwrap();
+    t.svm.set_account(fake_pool, pacc).unwrap();
+    let amm = N_FIXED_T + 6; // start of the amm buy segment in mode 7
+    let cases: Vec<(&str, Box<dyn Fn(&mut Vec<AccountMeta>)>, &str)> = vec![
+        ("foreign pool", Box::new(move |m: &mut Vec<AccountMeta>| { m[6].pubkey = fake_pool; m[amm].pubkey = fake_pool; }), "Custom(6005)"),
+        ("attacker's quote ATA as capital", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 6].pubkey = att), "Custom(6005)"),
+        ("attacker as user", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 1].pubkey = att), "Custom(6005)"),
+        ("other quote mint", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 4].pubkey = att), "Custom(6005)"),
+        ("foreign base ATA", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 5].pubkey = att), "Custom(6005)"),
+        ("fake pump_amm program", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 16].pubkey = fake_prog), "Custom(6005)"),
+        ("fake quote token program", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 12].pubkey = fake_prog), "Custom(6012)"),
+        ("other pool vault", Box::new(move |m: &mut Vec<AccountMeta>| m[amm + 8].pubkey = att), "Custom(6005)"),
+    ];
+    for (what, tw, code) in cases {
+        let ix = qamm_tick_ix(&t, &q, &f, pool, 7, |m| tw(m));
+        let e = qtick(&mut t, ix).unwrap_err();
+        assert!(e.contains(code), "{what}: {e}");
+    }
+    // feature off → refused
+    let ix = features_ix(&t, &op.pubkey(), 0);
+    send(&mut t.svm, &[ix], &[&op]).unwrap();
+    let ix = qamm_tick_ix(&t, &q, &f, pool, 7, |_| {});
+    assert!(qtick(&mut t, ix).unwrap_err().contains("Custom(6013)"), "feature off");
+    assert_eq!(tokens_of(&t, &q.qata), 1_000_000_000_000, "nothing left the heart's quote balance");
+}

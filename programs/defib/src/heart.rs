@@ -71,22 +71,29 @@ enum Act { None, Buy(u64, &'static str), Sell(u64, &'static str) }
 /// accounts: [payer (s,w), config, heart_state (w), heart_vault (w), mint (w), heart_ata (w), bonding_curve | canonical pool, system, token program of the mint]
 ///   mode 1 (buy):  + heart ATA create (6) + pump buy (18) + ATA program      mode 2 (sell): + pump sell (16)
 ///   mode 3 (PumpSwap buy): + WSOL ATA create (6) + base ATA create (6) + pump_amm buy (n)   mode 4 (PumpSwap sell): + WSOL ATA create (6) + pump_amm sell (n)
-/// data: mode u8, [n u8 for modes 3/4]
+///   mode 5 (quoted curve buy): + heart ATA create (6) + pump buy_v2 (n) + ATA program   mode 6 (quoted curve sell): + pump sell_v2 (n)
+///   mode 7 (quoted PumpSwap buy): + base ATA create (6) + pump_amm buy (n) + ATA program   mode 8 (quoted PumpSwap sell): + pump_amm sell (n)
+///   (modes 5–8 need feature QUOTE_ASSETS; 7/8 trade the coin/buyback-token canonical pool after migrate_v2, no SOL wrapping)
+/// data: mode u8, [n u8 for modes 3–8]
 pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mode = *data.first().ok_or(ProgramError::InvalidInstructionData)?;
     let n_amm = data.get(1).copied().unwrap_or(0) as usize;
-    let amm_mode = mode == 3 || mode == 4;
+    // modes 7/8 (feature QUOTE_ASSETS): a curve quoted in the buyback token migrated to its coin/buyback-token PumpSwap pool
+    let qamm_mode = mode == 7 || mode == 8;
+    let amm_mode = mode == 3 || mode == 4 || qamm_mode;
     // modes 5/6 (feature QUOTE_ASSETS): curve quoted in the buyback token instead of SOL (pump buy/sell v2)
     let quote_mode = mode == 5 || mode == 6;
+    let quoted = quote_mode || qamm_mode;
     if quote_mode && n_amm < if mode == 5 { 27 } else { 26 } { return Err(ProgramError::InvalidInstructionData); }
     if amm_mode && n_amm < 17 { return Err(ProgramError::InvalidInstructionData); }
-    let amm_off = if mode == 3 { 2 * crate::amm::N_ATA } else { crate::amm::N_ATA };
+    let amm_off = match mode { 3 => 2 * crate::amm::N_ATA, 4 | 7 => crate::amm::N_ATA, _ => 0 };
     let need = N_FIXED + match mode {
         1 => N_HEART_ATA + N_HEART_BUY + 1,
         2 => N_HEART_SELL,
         3 | 4 => amm_off + n_amm,
         5 => N_HEART_ATA + n_amm + 1,
-        6 => n_amm,
+        6 | 8 => n_amm,
+        7 => crate::amm::N_ATA + n_amm + 1,
         _ => return Err(ProgramError::InvalidInstructionData),
     };
     if accounts.len() < need { return Err(ProgramError::NotEnoughAccountKeys); }
@@ -96,7 +103,7 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     };
     let cfg = load_config(program_id, config)?;
     if cfg.paused { return Err(DefibError::Paused.into()); }
-    if quote_mode && (cfg.features & FEATURE_QUOTE_ASSETS == 0 || !cfg.defib_mint_set) { return Err(DefibError::WrongStage.into()); }
+    if quoted && (cfg.features & FEATURE_QUOTE_ASSETS == 0 || !cfg.defib_mint_set) { return Err(DefibError::WrongStage.into()); }
     let p = cfg.params;
     if !hstate.owned_by(program_id) { return Err(DefibError::BadOwner.into()); }
     let (hs_addr, _) = find_pda(&[SEED_HEART_STATE, mint.address().as_ref()], program_id);
@@ -104,7 +111,9 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     if hstate.address() != &hs_addr || vault.address() != &hv_addr { return Err(DefibError::BadPda.into()); }
     if hstate.try_borrow()?.first() != Some(&HEART_STATE_DISC) { return Err(DefibError::BadAccountData.into()); }
     if !crate::amm::is_token_program(token.address()) || !mint.owned_by(token.address()) { return Err(DefibError::BadProgram.into()); }
-    if amm_mode {
+    if qamm_mode {
+        crate::amm::check_pool_quoted(curve, mint.address(), &cfg.defib_mint)?; // canonical coin/buyback-token pool
+    } else if amm_mode {
         crate::amm::check_pool(curve, mint.address())?; // `curve` slot holds the canonical PumpSwap pool here
     } else {
         let (curve_addr, _) = Address::find_program_address(&[b"bonding-curve", mint.address().as_ref()], &PUMP);
@@ -122,7 +131,7 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     let market = |curve: &AccountView, segs: &[AccountView]| -> Result<(u128, u128), ProgramError> {
         if amm_mode { return crate::amm::reserves(curve, &segs[amm_off..amm_off + n_amm]); }
         let (t, q, complete) = reserves(curve)?;
-        if complete { return Err(DefibError::WrongStage.into()); } // migrated → use modes 3/4 (PumpSwap)
+        if complete { return Err(DefibError::WrongStage.into()); } // migrated → modes 3/4 (SOL pool) or 7/8 (quoted pool)
         Ok((t, q))
     };
     let (vtok, vsol) = market(curve, segs)?;
@@ -143,8 +152,10 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     let keep = rent.try_minimum_balance(0)? + rent.try_minimum_balance(170)? + crate::launch::TRADE_BUFFER;
     // quote mode: the heart's trading capital is its buyback-token balance (quote ATA), not SOL
     let qseg_off = if mode == 5 { N_HEART_ATA } else { 0 };
-    let quote_ata: Option<&AccountView> = if quote_mode { segs.get(qseg_off + 15) } else { None };
-    if let Some(qa) = quote_ata {
+    let quote_ata: Option<&AccountView> = if qamm_mode {
+        Some(crate::amm::quoted_ata(&segs[amm_off..amm_off + n_amm], &hv_addr, &cfg.defib_mint)?)
+    } else if quote_mode { segs.get(qseg_off + 15) } else { None };
+    if let (true, Some(qa)) = (quote_mode, quote_ata) {
         let qprog = segs[qseg_off + 4].address();
         if !crate::amm::is_token_program(qprog) { return Err(DefibError::BadProgram.into()); }
         let (want, _) = Address::find_program_address(&[hv_addr.as_ref(), qprog.as_ref(), cfg.defib_mint.as_ref()], &ATA_PROGRAM);
@@ -183,12 +194,14 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
     let reason = match act {
         Act::None => "",
         Act::Buy(amt, why) => {
-            if mode != 1 && mode != 3 && mode != 5 { return Err(DefibError::HeartModeMismatch.into()); }
+            if mode != 1 && mode != 3 && mode != 5 && mode != 7 { return Err(DefibError::HeartModeMismatch.into()); }
             let before = token_balance(hata);
             let net = amt as u128 * (10_000 - CURVE_FEE_BPS) / 10_000;
             let expected = vtok - vsol * vtok / (vsol + net);
             let min_out = (expected * (10_000 - SLIPPAGE_BPS) / 10_000).max(1) as u64;
-            if mode == 3 {
+            if mode == 7 {
+                crate::amm::buy_quoted(vault, &[SEED_HEART, mint.address().as_ref(), &vb], hata, mint.address(), &cfg.defib_mint, segs, n_amm, amt, min_out)?;
+            } else if mode == 3 {
                 crate::amm::buy(vault, &[SEED_HEART, mint.address().as_ref(), &vb], hata, mint.address(), segs, n_amm, amt, min_out)?;
             } else if mode == 5 {
                 let (s_ata, rest) = segs.split_at(N_HEART_ATA);
@@ -236,12 +249,14 @@ pub fn heart_tick(program_id: &Address, accounts: &mut [AccountView], data: &[u8
             why
         }
         Act::Sell(q, why) => {
-            if mode != 2 && mode != 4 && mode != 6 { return Err(DefibError::HeartModeMismatch.into()); }
+            if mode != 2 && mode != 4 && mode != 6 && mode != 8 { return Err(DefibError::HeartModeMismatch.into()); }
             if q == 0 { return Err(DefibError::BelowThreshold.into()); }
             let before = match quote_ata { Some(qa) => token_balance(qa), None => vault.lamports() };
             let gross = vsol - vsol * vtok / (vtok + q as u128);
             let min_sol = (gross * (10_000 - CURVE_FEE_BPS - SLIPPAGE_BPS) / 10_000) as u64;
-            if mode == 4 {
+            if mode == 8 {
+                crate::amm::sell_quoted(vault, &[SEED_HEART, mint.address().as_ref(), &vb], hata, mint.address(), &cfg.defib_mint, segs, n_amm, q, min_sol)?;
+            } else if mode == 4 {
                 crate::amm::sell(vault, &[SEED_HEART, mint.address().as_ref(), &vb], hata, mint.address(), segs, n_amm, q, min_sol)?;
             } else if mode == 6 {
                 let s_sell = &segs[..n_amm];
